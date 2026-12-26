@@ -1571,6 +1571,57 @@ confirmAssign = async function(){
   _confirmAssign();
   setTimeout(() => toast('اتنشر البرنامج واتحفظ ✓ هيظهر عند المتدرب على موبايله أول ما يفتح حسابه'), 400);
 };
+
+const _approveSplitAndSendLocal = approveSplitAndSend;
+approveSplitAndSend = async function(ctx, name){
+  const key = splitSendKey(ctx, name);
+  if(S.splitSendBusy || S.splitSendDone[key]) return;
+  const prep = prepareSplitProgramme(ctx, name);
+  if(prep.error){ toast(prep.error); return; }
+  if(!REAL.profile || !isCoachLikeProfile(REAL.profile)){
+    toast('سجل دخول كمدرب معتمد الأول عشان تحفظ وتعتمد وتبعت الجدول'); return;
+  }
+  const t = prep.t, programme = prep.programme;
+  if(t.programSent){
+    const ok = await askConfirm(
+      'عند ' + t.name + ' جدول منشور حاليًا. لو كملت، تقسيمة «' + name + '» هتتحفظ وتتعتمد وتتبعت له وتستبدل/تحدّث الجدول اللي شايفه. تكمل؟',
+      {title:'استبدال جدول المتدرب الحالي؟', confirmLabel:'أيوه، احفظ واعتمد وابعت', cancelLabel:'لا، خليه زي ما هو'});
+    if(!ok) return;
+  }
+  if(S.splitSendBusy || S.splitSendDone[key]) return;
+  S.splitSendBusy = key; refreshSplitCtx(ctx);
+  try{
+    const start = new Date().toISOString().slice(0, 10);
+    const publishProgramme = clone(programme);
+    publishProgramme.days.forEach(d => d.items.forEach(it => {
+      const snap = customSnapshot(exById(it.exId));
+      if(snap) it.customSnapshot = snap;
+    }));
+    const row = {
+      coach_id: REAL.profile.id,
+      trainee_id: t.id,
+      title: programme.name,
+      goal: programme.goal,
+      brief: {start, weeks: programme.weeks, msg: S.assignMsg,
+        text: briefText(programme, t, {start, weeks: programme.weeks, msg: S.assignMsg})},
+      programme: publishProgramme,
+      status: 'published',
+      version: (REAL.versionByTrainee[t.id] || 0) + 1,
+      published_at: new Date().toISOString()
+    };
+    const {data, error} = await REAL.sb.from('programmes').insert(row).select('id,trainee_id,version').single();
+    if(error) throw error;
+    if(data){ REAL.programmeIdByTrainee[t.id] = data.id; REAL.versionByTrainee[t.id] = data.version; }
+    applySentSplit(t, programme);
+    S.splitSendDone[key] = true;
+    toast('اتحفظ واعتمد واتبعت جدول «' + name + '» لـ ' + t.name + ' ✓ هيظهر عنده أول ما يفتح حسابه');
+  }catch(err){
+    toast('الجدول ما اتبعتش — ' + errAr(err));
+  }finally{
+    S.splitSendBusy = '';
+    refreshSplitCtx(ctx);
+  }
+};
 function persistLog(tid, it, day){
   if(!REAL.profile || REAL.profile.role !== 'trainee' || tid !== REAL.profile.id) return;
   const programmeId = REAL.programmeIdByTrainee[tid];
@@ -3450,8 +3501,8 @@ function fmtBytes(n){
   if(n < 1024 * 1024) return Math.round(n / 1024) + ' كيلوبايت';
   return (n / 1024 / 1024).toFixed(1) + ' ميجا';
 }
-function customField(id, label, inner, hint){
-  return '<div class="field"><label class="f" for="' + id + '">' + label + '</label>' + inner +
+function customField(id, label, inner, hint, wide){
+  return '<div class="field' + ((wide || ['ceName','ceTarget','ceInstructions','ceSafety'].includes(id)) ? ' wide' : '') + '"><label class="f" for="' + id + '">' + label + '</label>' + inner +
     (hint ? '<span class="small">' + hint + '</span>' : '') + '</div>';
 }
 function openCustomExerciseForm(editId, returnTo){
