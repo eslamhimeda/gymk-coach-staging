@@ -33,6 +33,10 @@ function parseInviteToken(){
 function extractInviteToken(value){
   const v = String(value || '').trim();
   if(!v) return null;
+  // Whole WhatsApp message pasted: token may appear in the link and/or alone
+  // on its own line. Prefer the gymk_ token anywhere in the text.
+  const gymk = v.match(/gymk_[A-Za-z0-9_-]+/);
+  if(gymk) return gymk[0];
   try{
     const u = new URL(v);
     const q = u.searchParams.get('invite');
@@ -40,8 +44,11 @@ function extractInviteToken(value){
     const hp = new URLSearchParams(u.hash.replace(/^#/, ''));
     if(hp.get('invite')) return hp.get('invite').trim();
   }catch(e){}
-  const m = v.match(/invite=([^&#\s]+)/) || v.match(/(gymk_[A-Za-z0-9_-]+)/);
-  return m ? decodeURIComponent(m[1]).trim() : v;
+  const m = v.match(/[?&#]invite=([A-Za-z0-9_-]+)/);
+  if(m) return m[1];
+  // Single pasted code only; never send a whole message as a token.
+  if(!/\s/.test(v)) return v.replace(/^[<("']+|[>)"'.,;:!?]+$/g, '');
+  return null;
 }
 function appBase(){
   if(cfg.APP_BASE_URL) return cfg.APP_BASE_URL;
@@ -174,7 +181,7 @@ vAuth = function(){
     '<p class="small" style="margin:12px 0 6px">هيوصلك إيميل فيه <b>لينك دخول</b> — افتحه من نفس الموبايل والمتصفح وهتدخل على طول من غير كلمة سر. مفيش كود أرقام في الإيميل حاليًا.</p>' +
     (REAL.authRole === 'trainee'
       ? '<label class="f" style="margin-top:14px">' + (REAL.inviteToken ? 'كود الدعوة محفوظ من اللينك ✓ لو عايز تغيّره الصق لينك أو كود تاني هنا' : 'عندك لينك أو كود دعوة من مدربك؟ الصقه هنا أو افتح لينك الدعوة نفسه') + '</label>' +
-        '<input class="inp" id="realInviteCode" placeholder="الصق لينك الدعوة أو الكود gymk_…" value="">'
+        '<input class="inp" id="realInviteCode" placeholder="الصق رسالة الدعوة أو اللينك أو الكود gymk_…" value="">'
       : '') +
     '</section></div>';
 };
@@ -455,21 +462,35 @@ createInvite = async function(){
 inviteText = function(){
   const inv = S.pendingInvite;
   if(!inv) return S.inviteCode;
-  return 'أهلًا يا ' + inv.name + '، أنا ' + inv.coachName + '. ده لينك حسابك في GYMK Coach عشان يوصلك برنامجك وبريفه وتسجل تمرينك من موبايلك:\n' +
-    inv.link + '\nافتح اللينك وسجّل بإيميلك، وضيف رقم الواتساب بتاعك في ملفك، وهتتربط بيا على طول. رقم الواتساب للتواصل بس والدخول بالإيميل.' +
-    '\nولو اللينك ما اشتغلش، افتح التطبيق واختار «أنا متدرب» وحط كود الدعوة ده: ' + inv.code +
-    (waNum(coachWa()) ? '\nولو احتجت أي حاجة كلمني على رقمي ده على طول.' : '');
+  const coach = String(inv.coachName || '').replace(/^كابتن\s+/, '');
+  return 'أهلًا ' + inv.name + '، أنا كابتن ' + coach + '.\n' +
+    'ده لينك برنامجك على GYMK Coach:\n' + inv.link + '\n' +
+    'افتح اللينك وسجل بإيميلك، وضيف رقم الواتساب في ملفك.\n' +
+    'ولو طلب كود الدعوة، انسخ الكود ده:\n' + inv.code;
 };
-copyInvite = function(){
-  const text = S.pendingInvite ? S.pendingInvite.link : S.inviteCode;
-  const done = () => toast('اتنسخ لينك الدعوة — ابعته للعميل واتساب');
+function copyInvitePart(text, doneMsg, failMsg){
+  const done = () => toast(doneMsg);
+  const fail = () => toast(failMsg);
   if(navigator.clipboard && navigator.clipboard.writeText)
-    navigator.clipboard.writeText(text).then(done).catch(() => copyFallback(text, done, () => toast('النسخ ما اشتغلش — انسخ اللينك يدويًا')));
-  else copyFallback(text, done, () => toast('النسخ ما اشتغلش — انسخ اللينك يدويًا'));
+    navigator.clipboard.writeText(text).then(done).catch(() => copyFallback(text, done, fail));
+  else copyFallback(text, done, fail);
+}
+copyInviteCode = function(){
+  const code = S.pendingInvite ? S.pendingInvite.code : S.authCode;
+  copyInvitePart(code, 'اتنسخ كود الدعوة ✓ الصقه زي ما هو', 'النسخ ما اشتغلش — انسخ الكود يدويًا من الكارت');
+};
+copyInviteLink = function(){
+  const link = S.pendingInvite ? S.pendingInvite.link : S.inviteCode;
+  copyInvitePart(link, 'اتنسخ لينك الدعوة ✓ ابعته للمتدرب', 'النسخ ما اشتغلش — انسخ اللينك يدويًا من الكارت');
+};
+copyInvite = function(){ copyInviteLink(); };
+copyInviteText = function(){
+  copyInvitePart(inviteText(), 'اتنسخت رسالة الدعوة ✓ الصقها في واتساب وابعتها للمتدرب',
+    'النسخ ما اشتغلش — انسخ الكود أو اللينك من الكارت يدويًا');
 };
 tryInviteAsTrainee = function(){
   toast('ابعت لينك الدعوة للمتدرب يفتحه من موبايله — هو هيسجل بإيميله ويتربط بيك، وانت هتشوفه هنا في متدربينك');
-  copyInvite();
+  copyInviteLink();
 };
 const _confirmAssign = confirmAssign;
 confirmAssign = async function(){
@@ -607,8 +628,8 @@ vTrainee = function(){
       '<p class="sub" style="max-width:540px;margin:0 auto">انت مسجل كمتدرب، بس لسه ما ارتبطتش بمدرب. افتح لينك الدعوة اللي مدربك بعتهولك واتساب وانت داخل بحسابك ده وهيتفعّل تلقائيًا، أو الصق لينك الدعوة أو الكود هنا ودوس تفعيل. أول ما الدعوة تتفعّل هترتبط بمدربك ويظهر برنامجك هنا أول ما يبعته.</p>' +
       (S.authError ? '<div class="errBox" style="margin-top:12px">' + esc(S.authError) + '</div>' : '') +
       '<div class="row" style="margin-top:16px"><div class="field" style="flex:1;min-width:200px">' +
-      '<label class="f" for="realInviteCode2">لينك الدعوة أو الكود</label>' +
-      '<input class="inp" id="realInviteCode2" placeholder="الصق لينك الدعوة أو الكود gymk_…"></div>' +
+      '<label class="f" for="realInviteCode2">رسالة الدعوة أو اللينك أو الكود</label>' +
+      '<input class="inp" id="realInviteCode2" placeholder="الصق رسالة الدعوة أو اللينك أو الكود gymk_…"></div>' +
       '<button class="btn gold" style="margin-top:18px" ' + A('realRedeemManual') + '>فعّل الدعوة</button></div>' +
       '<div class="row" style="justify-content:center;margin-top:14px">' +
       '<button class="btn" ' + A('go','lib') + '>اتفرج على مكتبة التمارين</button>' +
@@ -644,7 +665,7 @@ Object.assign(ACTIONS, {
   realRefresh: () => loadAccount(true),
   realRedeemManual: async () => {
     const code = extractInviteToken(fieldVal('realInviteCode2'));
-    if(!code){ toast('الصق لينك الدعوة أو الكود الأول'); return; }
+    if(!code){ toast('الصق رسالة الدعوة أو اللينك أو الكود الأول'); return; }
     REAL.inviteToken = code; savePendingInvite({token: code, role:'trainee'});
     if(await redeemInvite(code)) loadAccount(true); else render();
   },

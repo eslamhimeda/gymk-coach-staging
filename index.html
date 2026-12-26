@@ -833,8 +833,14 @@ function tCard(t){
  '<button class="btn sm" '+A('previewAs',t.id)+'>شوف شاشته</button>'+
  '<button class="btn sm" '+A('buildFor',t.id)+'>'+(t.programSent===false?'اعمل له جدول بنفسك':'عدّل برنامجه')+'</button></div></article>';
 }
-function copyInvite(){const done=()=>toast('اتنسخ كود الدعوة: '+S.inviteCode);
- if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(S.inviteCode).then(done).catch(done);else done()}
+function copyPlain(text,doneMsg,failMsg){const done=()=>toast(doneMsg);const fail=()=>toast(failMsg);
+ if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(text).then(done).catch(()=>copyFallback(text,done,fail));
+ else copyFallback(text,done,fail)}
+function copyInviteCode(){const code=S.pendingInvite?S.pendingInvite.code:S.authCode||S.inviteCode;
+ copyPlain(code,'اتنسخ كود الدعوة ✓ الصقه زي ما هو','النسخ ما اشتغلش — انسخ الكود يدويًا من الكارت')}
+function copyInviteLink(){const link=S.pendingInvite&&S.pendingInvite.link?S.pendingInvite.link:S.inviteCode;
+ copyPlain(link,'اتنسخ لينك الدعوة ✓ ابعته للمتدرب','النسخ ما اشتغلش — انسخ اللينك يدويًا من الكارت')}
+function copyInvite(){copyInviteLink()}
 function newInvite(){S.inviteCode='GYMK-ESLAM-'+Math.floor(1000+Math.random()*9000);render();toast('اتعمل كود دعوة جديد (معاينة)')}
 function previewAs(id){S.selTrainee=id;setMode('trainee')}
 function progTotal(p){return p.days.reduce((s,d)=>s+d.items.length,0)}
@@ -1088,13 +1094,17 @@ function createInvite(){
 function inviteText(){
  const inv=S.pendingInvite;
  if(!inv)return S.inviteCode;
- return 'أهلًا يا '+inv.name+'، أنا '+inv.coachName+'. دي دعوتك لحسابك في GYMK Coach عشان يوصلك برنامجك وبريفه وتسجل تمرينك من موبايلك. كود الدعوة الخاص بيك: '+inv.code+' — افتح التطبيق واختار «أنا متدرب» ودخّل الكود برقم الواتساب ده نفسه.'+
-  (waNum(coachWa())?' ولو احتجت أي حاجة كلمني على رقمي ده على طول.':'');
+ const coach=String(inv.coachName||'').replace(/^كابتن\s+/,'');
+ const link=inv.link||S.inviteCode;
+ return 'أهلًا '+inv.name+'، أنا كابتن '+coach+'.\n'+
+  'ده لينك برنامجك على GYMK Coach:\n'+link+'\n'+
+  'افتح اللينك وسجل بإيميلك، وضيف رقم الواتساب في ملفك.\n'+
+  'ولو طلب كود الدعوة، انسخ الكود ده:\n'+inv.code;
 }
 function copyInviteText(){
  const text=inviteText();
- const done=()=>toast('اتنسخت رسالة الدعوة — الصقها في واتساب وابعتها للعميل');
- const fail=()=>toast('النسخ ما اشتغلش هنا — انسخ الكود يدويًا: '+S.inviteCode);
+ const done=()=>toast('اتنسخت رسالة الدعوة ✓ الصقها في واتساب وابعتها للمتدرب');
+ const fail=()=>toast('النسخ ما اشتغلش هنا — انسخ الكود أو اللينك من الكارت يدويًا');
  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(text).then(done).catch(()=>copyFallback(text,done,fail));
  else copyFallback(text,done,fail);
 }
@@ -1111,13 +1121,15 @@ function inviteHtml(){
  return (inv?'<div class="okBox" style="margin-bottom:14px"><div class="row">'+
   '<div style="flex:1 1 100%;min-width:0"><b>دعوة '+esc(inv.name)+'</b>'+(inv.phone?' — '+esc(inv.phone):'')+
   '<span class="small" style="display:block;color:#d1fae5">الحالة: '+esc(inv.status)+'. لينك الدعوة خاص بيه هو بس وبيشتغل مرة واحدة — ابعته واتساب وهو هيتسجل بالإيميل ويضيف رقم الواتساب بتاعه في ملفه ويتربط بيك.</span></div>'+
-  '<span class="tag c inviteCodeBig" dir="ltr">'+inv.code+'</span></div>'+
+  '<span class="small" style="flex:1 1 100%">لينك الدعوة:</span><span class="tag c inviteCodeBig" dir="ltr">'+esc(inv.link||S.inviteCode)+'</span>'+
+  '<span class="small" style="flex:1 1 100%">كود الدعوة:</span><span class="tag c inviteCodeBig" dir="ltr">'+esc(inv.code)+'</span></div>'+
   '<div class="row" style="margin-top:11px">'+
-  (waNum(inv.phone)?waBtn(inv.phone,inviteText(),'ابعت الدعوة واتساب لـ '+esc(inv.name.split(' ')[0]),'sm')
+  (waNum(inv.phone)?waBtn(inv.phone,inviteText(),'ابعت الدعوة واتساب','sm')
                    :'<span class="small">حط رقم واتساب العميل في الدعوة الجاية عشان تبعتها له واتساب على طول من هنا.</span>')+
-  '<button class="btn sm" '+A('copyInvite')+'>انسخ لينك الدعوة</button>'+
-  '<button class="btn sm" '+A('copyInviteText')+'>انسخ رسالة الدعوة للواتساب</button>'+
-  '<button class="btn gold sm" '+A('tryInviteAsTrainee')+'>'+(inv.traineeId?'بدّل لحساب '+esc(inv.name.split(' ')[0])+' وشوف برنامجه':'انسخ اللينك وجرّبه كمتدرب')+'</button></div></div>':'')+
+  '<button class="btn sm" '+A('copyInviteCode')+'>انسخ الكود</button>'+
+  '<button class="btn sm" '+A('copyInviteLink')+'>انسخ اللينك</button>'+
+  '<button class="btn sm" '+A('copyInviteText')+'>انسخ رسالة الدعوة</button>'+
+  '<button class="btn gold sm" '+A('tryInviteAsTrainee')+'>'+(inv.traineeId?'بدّل لحساب '+esc(inv.name.split(' ')[0])+' وشوف برنامجه':'جرّبه كمتدرب')+'</button></div></div>':'')+
  '<h3>'+(inv?'دعوة عميل تاني':'اعمل دعوة لعميلك')+'</h3>'+
  '<p class="sub" style="margin-bottom:11px">اكتب اسم العميل ورقم الواتساب بتاعه، والتطبيق هيعمل لينك دعوة خاص بيه. دوس «ابعت الدعوة واتساب» وهتتفتح محادثته عندك بالرسالة جاهزة، وهو يفتح اللينك ويسجل بالإيميل ويضيف رقم الواتساب بتاعه في ملفه ويتربط بيك على طول.</p>'+
  '<div class="row"><div class="field" style="flex:2"><label class="f" for="inviteName">اسم العميل</label>'+
@@ -2264,6 +2276,8 @@ const ACTIONS={
  railHome:()=>{S.railSection=null;go(S.mode==='coach'?'dash':'trainee')},
  openLibSection:(el,m)=>{S.libMuscle=m;S.libSub='الكل';S.libLimit=36;render();jumpTo('lib-filters')},
  copyInvite:()=>copyInvite(),
+ copyInviteCode:()=>copyInviteCode(),
+ copyInviteLink:()=>copyInviteLink(),
  newInvite:()=>newInvite(),
  openTDetail:(el,id)=>openTDetail(id),
  previewAs:(el,id)=>previewAs(id),
