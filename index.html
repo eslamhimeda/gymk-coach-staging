@@ -349,6 +349,9 @@ input,select,textarea{max-width:100%;min-width:0}
 .deviceRow>*{min-width:0}
 .resetBox{border:1px solid rgba(251,191,36,.45);border-radius:14px;padding:12px;margin-top:10px;background:rgba(251,191,36,.07)}
 .credSuccess .inviteCodeBig{flex:1 1 180px}
+.masterInviteField{flex:1 1 220px;max-width:100%}
+.masterInvite .row>.btn{flex:1 1 150px;max-width:100%}
+@media(max-width:600px){.masterInviteField{flex-basis:100%}.masterInvite .row>.btn{flex-basis:138px}}
 .legacyInvite summary{cursor:pointer;font-weight:800;color:var(--mut);padding:8px 0}
 @media(max-width:600px){.deviceRow .row{flex:1 1 100%}.deviceRow .row>.btn{flex:1 1 130px}}
 /* in-page confirmation modal: replaces browser-native dialogs */
@@ -2478,6 +2481,6 @@ render();
 </script>
 <script src="config.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="real.js?v=20261226-modal1"></script>
+<script src="real.js?v=20261226-coachinvite1"></script>
 </body>
 </html>

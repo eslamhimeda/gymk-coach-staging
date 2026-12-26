@@ -31,7 +31,8 @@ const REAL = {
   credDraft:{}, credSuccess:null, credError:'', adminBusy:'', adminError:'',
   resetFor:null, resetDraft:{},
   masterCoaches:[], masterError:'', masterResetFor:null, masterResetDraft:{},
-  masterLimitDraft:{}, masterCredSuccess:null
+  masterLimitDraft:{}, masterCredSuccess:null,
+  masterInviteDraft:{name:'', whatsapp:''}, masterInviteError:''
 };
 REAL.authRole = REAL.inviteToken ? 'trainee' : 'coach';
 
@@ -1374,12 +1375,22 @@ function captureCredDraft(){
   REAL.credDraft = d;
   return d;
 }
+function captureMasterInviteDraft(){
+  const d = Object.assign({name:'', whatsapp:''}, REAL.masterInviteDraft || {});
+  const nameEl = document.getElementById('masterInviteName');
+  const whatsEl = document.getElementById('masterInviteWhats');
+  if(nameEl) d.name = nameEl.value;
+  if(whatsEl) d.whatsapp = whatsEl.value;
+  REAL.masterInviteDraft = d;
+  return d;
+}
 function captureResetDraft(id){
   const el = document.getElementById('resetPass-' + id);
   if(el) REAL.resetDraft[id] = el.value;
 }
 function captureAllDrafts(){
   captureCredDraft();
+  captureMasterInviteDraft();
   if(REAL.resetFor) captureResetDraft(REAL.resetFor);
   if(REAL.masterResetFor){
     const el = document.getElementById('masterResetPass-' + REAL.masterResetFor);
@@ -1699,6 +1710,70 @@ function masterDeviceHtml(c, d){
     (d.device_id ? ' • <span dir="ltr">…' + esc(String(d.device_id).slice(-6)) + '</span>' : '') +
     '</span></div><div class="row">' + acts + '</div></div>';
 }
+function coachInviteLink(){
+  return String(appBase() || '').split('#')[0];
+}
+function coachInviteMessage(name){
+  const coachName = String(name || '').trim();
+  return 'أهلًا كابتن' + (coachName ? ' ' + coachName : '') + '، بدعوك تجرب GYMK Coach لتنظيم برامج متدربينك وبعتها لهم ومتابعة تسجيلاتهم.\n' +
+    'ده لينك التطبيق:\n' +
+    coachInviteLink() + '\n' +
+    'افتح اللينك واختار «دخول المدرب»، وبعدين «حساب مدرب جديد».\n' +
+    'اعمل حسابك بإيميلك وكلمة سر من اختيارك، واكتب اسمك ورقم واتسابك.\n' +
+    'حسابك وجهازك الأول هيستنوا موافقة الماستر، وبعد الموافقة تقدر تدخل لوحتك. كل مدرب له حساب واحد وجهاز واحد، وأي جهاز إضافي لازم موافقة الماستر.';
+}
+function egyptianWhatsApp(raw){
+  const original = String(raw || '').trim();
+  if(!original) return {ok:true, empty:true, digits:''};
+  let d = original.replace(/[\s()-]/g, '');
+  if(d.indexOf('+') === 0) d = d.slice(1);
+  if(d.indexOf('00') === 0) d = d.slice(2);
+  if(!/^\d+$/.test(d)) return {ok:false, empty:false, digits:''};
+  if(/^0(10|11|12|15)\d{8}$/.test(d)) return {ok:true, empty:false, digits:'20' + d.slice(1)};
+  if(/^20(10|11|12|15)\d{8}$/.test(d)) return {ok:true, empty:false, digits:d};
+  if(/^(10|11|12|15)\d{8}$/.test(d)) return {ok:true, empty:false, digits:'20' + d};
+  return {ok:false, empty:false, digits:''};
+}
+function masterCoachInviteHtml(){
+  const d = REAL.masterInviteDraft || {};
+  const link = coachInviteLink();
+  return '<section class="card hero masterInvite" style="margin-bottom:12px">' +
+    '<h2 style="margin-bottom:6px">ابعت دعوة لمدرب</h2>' +
+    '<p class="sub">ابعت له لينك التطبيق واتساب أو انسخ اللينك/الرسالة وابعتها بنفسك. هو هيعمل حسابه بإيميله وكلمة سره، وانت توافق على حسابه وجهازه الأول من هنا. الاسم ورقم الواتساب اختياريين للنسخ، والرقم مطلوب بس للإرسال المباشر واتساب.</p>' +
+    (REAL.masterInviteError ? '<div class="errBox" role="alert" style="margin:12px 0 0">' + esc(REAL.masterInviteError) + '</div>' : '') +
+    '<div class="row" style="margin-top:14px;align-items:end">' +
+      '<div class="field masterInviteField"><label class="f" for="masterInviteName">اسم المدرب (اختياري)</label>' +
+      '<input class="inp" id="masterInviteName" type="text" placeholder="مثال: كابتن أحمد" value="' + esc(d.name || '') + '" autocomplete="name" ' + AIn('realMasterInviteInput','name') + '></div>' +
+      '<div class="field masterInviteField"><label class="f" for="masterInviteWhats">رقم واتساب المدرب (اختياري)</label>' +
+      '<input class="inp" id="masterInviteWhats" type="tel" inputmode="tel" placeholder="0100…" value="' + esc(d.whatsapp || '') + '" autocomplete="tel" ' + AIn('realMasterInviteInput','whatsapp') + '></div>' +
+    '</div>' +
+    '<span class="small" style="display:block;margin-top:12px">لينك التطبيق لوحده:</span>' +
+    '<span class="tag c inviteCodeBig" dir="ltr" style="margin-top:4px">' + esc(link) + '</span>' +
+    '<div class="row" style="margin-top:12px">' +
+      '<button type="button" class="btn wa" ' + A('realMasterInviteWhatsApp') + '>ابعت الدعوة واتساب</button>' +
+      '<button type="button" class="btn" ' + A('realMasterInviteCopy','link') + '>انسخ لينك التطبيق</button>' +
+      '<button type="button" class="btn" ' + A('realMasterInviteCopy','message') + '>انسخ رسالة الدعوة</button>' +
+    '</div></section>';
+}
+function sendMasterCoachInviteWhatsApp(){
+  const d = captureMasterInviteDraft();
+  const phone = egyptianWhatsApp(d.whatsapp);
+  if(phone.empty || !phone.ok){
+    REAL.masterInviteError = phone.empty
+      ? 'اكتب رقم واتساب المدرب الأول عشان تبعت الدعوة واتساب، أو انسخ اللينك/الرسالة وابعتها بنفسك.'
+      : 'رقم الواتساب ده مش رقم موبايل مصري صح — اكتبه بصيغة 0100… أو +20100… وبعدين ابعت الدعوة.';
+    render();
+    const inp = document.getElementById('masterInviteWhats');
+    if(inp) inp.focus();
+    toast(REAL.masterInviteError);
+    return;
+  }
+  REAL.masterInviteError = '';
+  const href = waHref(phone.digits, coachInviteMessage(d.name));
+  const opened = window.open(href, '_blank', 'noopener');
+  if(!opened) window.location.href = href;
+  toast('فتحنا واتساب برسالة الدعوة ✓ راجعها ودوس إرسال');
+}
 function masterCredSuccessHtml(){
   const c = REAL.masterCredSuccess;
   if(!c) return '';
@@ -1794,6 +1869,7 @@ function masterCoachesHtml(){
     '<span class="tag y">طلبات أجهزة مدربين: ' + counts.pendingDevices + '</span>' +
     '<span class="tag c">مدربين: ' + counts.coaches + '</span>' +
     '<button class="btn sm" ' + A('realRefresh') + '>تحديث القائمة</button></div></section>' +
+    masterCoachInviteHtml() +
     masterCredSuccessHtml() +
     (REAL.masterError ? '<div class="errBox">' + esc(REAL.masterError) + '</div>' : '') +
     (REAL.adminError ? '<div class="errBox">' + esc(REAL.adminError) + '</div>' : '') +
@@ -2381,6 +2457,18 @@ Object.assign(ACTIONS, {
       link: appBase(), reset: c.kind === 'reset'}), 'اتنسخت رسالة الواتساب كاملة ✓ الصقها وابعتها للمتدرب');
   },
   realDismissCred: () => { REAL.credSuccess = null; render(); toast('اتخفت كلمة السر المؤقتة من الشاشة ✓'); },
+  realMasterInviteInput: (el, field) => {
+    const d = captureMasterInviteDraft();
+    if(field === 'name' || field === 'whatsapp') d[field] = el.value;
+    REAL.masterInviteDraft = d;
+    if(field === 'whatsapp') REAL.masterInviteError = '';
+  },
+  realMasterInviteWhatsApp: () => sendMasterCoachInviteWhatsApp(),
+  realMasterInviteCopy: (el, part) => {
+    const d = captureMasterInviteDraft();
+    if(part === 'link') copyText(coachInviteLink(), 'اتنسخ لينك التطبيق ✓ ابعته للمدرب');
+    else copyText(coachInviteMessage(d.name), 'اتنسخت رسالة دعوة المدرب كاملة ✓ الصقها وابعتها له');
+  },
   realMasterApproveCoach: (el, id) => approveCoachAccount(id),
   realMasterRejectCoach: (el, id) => rejectCoachAccount(id),
   realMasterSetCoachAccess: (el, id, disabled) => setCoachAccessMaster(id, disabled),
@@ -2440,7 +2528,7 @@ Object.assign(ACTIONS, {
   },
   realSaveProfile: async () => { if(await saveProfile(null)) loadAccount(true); },
   realLogout: () => logout(),
-  realRefresh: () => loadAccount(true),
+  realRefresh: () => { captureAllDrafts(); return loadAccount(true); },
   realRedeemManual: async () => {
     const code = extractInviteToken(fieldVal('realInviteCode2'));
     if(!code){ toast('كود الدعوة مش بصيغة صح — الصق رسالة الدعوة أو اللينك كامل زي ما وصلك'); return; }
