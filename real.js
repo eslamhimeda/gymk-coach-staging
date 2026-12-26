@@ -1,9 +1,18 @@
 /* ============================================================================
    GYMK Coach — real backend layer (Supabase)
-   Login: free email magic link OR email+password. Password login avoids
-   repeated magic-link emails (and free-tier email rate limits) when a coach
-   and trainee switch accounts. WhatsApp is profile contact data for wa.me
-   buttons only — it is NOT a login credential. No phone OTP is faked here.
+   Master (Eslam) approves every coach account and every extra coach
+   device. Coach login: email magic link OR email+password; a new coach
+   signup stays pending (no coach data) until master approval, with one
+   approved device by default. Master may also work as a coach.
+   Trainee login: username+password ONLY. Trainee accounts are issued by the
+   coach (Edge Function coach-trainee-admin) with a temporary password the
+   trainee must change on first login; there is no trainee self-signup and
+   no trainee magic link. Internally a username maps to
+   username@trainee.gymkcoach.local for signInWithPassword — that internal
+   email is never shown in the UI. Each browser keeps a persistent device
+   UUID (localStorage gymk_device_id) sent as the x-device-id header; a
+   trainee's data loads only from a coach-approved device. WhatsApp is
+   profile contact data for wa.me buttons only — never a login credential.
    ============================================================================ */
 (function(){
 'use strict';
@@ -15,12 +24,137 @@ const REAL = {
   inviteToken: parseInviteToken(), needsProfile:false, needsInvite:false,
   authRole: null, authMode:'magic', authDraft:{}, passwordMsg:'', passwordError:'',
   busy:false, loadingFor:null, inviteConflict:false,
-  programmeIdByTrainee:{}, versionByTrainee:{}, persistTimers:{}, customSignedUrls:{}, customDraft:null
+  programmeIdByTrainee:{}, versionByTrainee:{}, persistTimers:{}, customSignedUrls:{}, customDraft:null,
+  deviceId: getDeviceId(), deviceLabel: deviceLabel(), deviceStatus:null,
+  gate:null, gateMsg:'', passwordChangedPendingComplete:false,
+  devicesByTrainee:{}, pendingDevices:[], devicesError:'',
+  credDraft:{}, credSuccess:null, credError:'', adminBusy:'', adminError:'',
+  resetFor:null, resetDraft:{},
+  masterCoaches:[], masterError:'', masterResetFor:null, masterResetDraft:{},
+  masterLimitDraft:{}, masterCredSuccess:null
 };
-try{
-  const pending = JSON.parse(localStorage.getItem('gymk_pending_profile') || 'null');
-  REAL.authRole = REAL.inviteToken ? 'trainee' : (pending && pending.role) || 'coach';
-}catch(e){ REAL.authRole = REAL.inviteToken ? 'trainee' : 'coach'; }
+REAL.authRole = REAL.inviteToken ? 'trainee' : 'coach';
+
+
+/* ---------- device identity (persistent per browser) ---------- */
+function newUuid(){
+  try{ if(window.crypto && crypto.randomUUID) return crypto.randomUUID(); }catch(e){}
+  const b = new Uint8Array(16);
+  try{ crypto.getRandomValues(b); }
+  catch(e){ for(let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256); }
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+  return h.slice(0,8) + '-' + h.slice(8,12) + '-' + h.slice(12,16) + '-' + h.slice(16,20) + '-' + h.slice(20);
+}
+function getDeviceId(){
+  let id = null;
+  try{ id = localStorage.getItem('gymk_device_id'); }catch(e){}
+  if(!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)){
+    id = newUuid();
+    try{ localStorage.setItem('gymk_device_id', id); }catch(e){}
+  }
+  return id;
+}
+function deviceLabel(){
+  const ua = String(navigator.userAgent || '');
+  let os = '';
+  if(/android/i.test(ua)) os = 'Android';
+  else if(/iphone/i.test(ua)) os = 'iPhone';
+  else if(/ipad/i.test(ua)) os = 'iPad';
+  else if(/windows/i.test(ua)) os = 'Windows';
+  else if(/macintosh|mac os/i.test(ua)) os = 'Mac';
+  else if(/linux/i.test(ua)) os = 'Linux';
+  let br = '';
+  if(/samsungbrowser/i.test(ua)) br = 'Samsung Internet';
+  else if(/edg\//i.test(ua)) br = 'Edge';
+  else if(/firefox/i.test(ua)) br = 'Firefox';
+  else if(/chrome|crios/i.test(ua)) br = 'Chrome';
+  else if(/safari/i.test(ua)) br = 'Safari';
+  const kind = /ipad/i.test(ua) ? 'تابلت'
+    : /android|iphone|mobile/i.test(ua) ? 'موبايل'
+    : /windows|macintosh|mac os|linux/i.test(ua) ? 'لاب/كمبيوتر' : 'جهاز';
+  const label = [kind, [os, br].filter(Boolean).join(' — ')].filter(Boolean).join(' — ');
+  return label || String(navigator.platform || 'جهاز').slice(0, 40);
+}
+/* ---------- trainee username ---------- */
+function normalizeUsername(raw){ return String(raw || '').trim().toLowerCase(); }
+function usernameError(raw){
+  const u = normalizeUsername(raw);
+  if(!u) return 'اكتب اسم المستخدم الأول.';
+  if(u.length < 3 || u.length > 32 || !/^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$/.test(u))
+    return 'اسم المستخدم لازم يبقى من 3 لـ 32 حرف، وحروف إنجليزي صغيرة وأرقام و . أو _ أو - بس، من غير مسافات.';
+  return '';
+}
+function internalEmail(username){ return normalizeUsername(username) + '@trainee.gymkcoach.local'; }
+function isInternalEmail(email){ return /@trainee\.gymkcoach\.local$/i.test(String(email || '')); }
+/* ---------- temporary password + strength ---------- */
+function generateTempPassword(){
+  const sets = ['ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnpqrstuvwxyz', '23456789', '!@#$%*?-_'];
+  const all = sets.join('');
+  const rnd = n => {
+    const b = new Uint32Array(1);
+    try{ crypto.getRandomValues(b); return b[0] % n; }
+    catch(e){ return Math.floor(Math.random() * n); }
+  };
+  const chars = sets.map(set => set[rnd(set.length)]);
+  while(chars.length < 14) chars.push(all[rnd(all.length)]);
+  for(let i = chars.length - 1; i > 0; i--){ const j = rnd(i + 1); [chars[i], chars[j]] = [chars[j], chars[i]]; }
+  return chars.join('');
+}
+function passwordStrength(pw){
+  const v = String(pw || '');
+  let score = 0;
+  if(v.length >= 8) score++;
+  if(v.length >= 12) score++;
+  if(/[a-z]/.test(v) && /[A-Z]/.test(v)) score++;
+  if(/[0-9]/.test(v)) score++;
+  if(/[^A-Za-z0-9]/.test(v)) score++;
+  const label = !v ? '' : score <= 2 ? 'ضعيفة' : score <= 3 ? 'متوسطة' : 'قوية';
+  return {score, pct: Math.min(100, score * 20), label};
+}
+function deviceGateState(status){
+  const st = String(status || '').toLowerCase();
+  if(st === 'approved') return 'approved';
+  if(st === 'pending') return 'pending';
+  if(st === 'rejected') return 'rejected';
+  if(st === 'revoked') return 'revoked';
+  return 'unknown';
+}
+function isMasterProfile(profile){ return !!(profile && profile.role === 'master'); }
+function isCoachLikeProfile(profile){ return !!(profile && (profile.role === 'coach' || profile.role === 'master')); }
+function roleLabelAr(role){ return role === 'master' ? 'ماستر' : role === 'coach' ? 'مدرب' : 'متدرب'; }
+function coachGateState(profile, gate){
+  if(!profile) return 'deviceError';
+  if(profile.access_disabled || profile.coach_status === 'disabled')
+    return profile.role === 'coach' ? 'coachDisabled' : 'disabled';
+  if(profile.role === 'coach' && profile.coach_status === 'pending') return 'coachPending';
+  if(profile.role === 'coach' && profile.coach_status === 'rejected') return 'coachRejected';
+  if(profile.must_change_password) return 'mustChange';
+  const g = String(gate || '').toLowerCase();
+  if(g === 'approved') return 'approved';
+  if(profile.role === 'coach' && g === 'pending') return 'coachDevicePending';
+  if(profile.role === 'coach' && g === 'rejected') return 'coachDeviceRejected';
+  if(profile.role === 'coach' && g === 'revoked') return 'coachDeviceRevoked';
+  return deviceGateState(g);
+}
+function masterPendingCounts(coaches){
+  const list = Array.isArray(coaches) ? coaches : [];
+  return {
+    pendingCoaches: list.filter(c => c.role === 'coach' && c.coach_status === 'pending').length,
+    pendingDevices: list.reduce((n,c) => n + ((c.devices || []).filter(d => d.status === 'pending').length), 0),
+    coaches: list.filter(c => c.role === 'coach').length
+  };
+}
+function credMessage(opts){
+  const o = opts || {};
+  const lines = ['أهلًا ' + (o.name || '') + '، ده حسابك على GYMK Coach:', o.link || appBase()];
+  if(o.username){ lines.push('اسم المستخدم:', o.username); }
+  lines.push(o.reset ? 'كلمة السر المؤقتة الجديدة:' : 'كلمة السر المؤقتة:', o.tempPassword || '');
+  lines.push('ادخل من «دخول المتدرب» باسم المستخدم وكلمة السر المؤقتة، وأول مرة هتغيّر كلمة السر لواحدة من اختيارك.');
+  lines.push('لو دخلت من موبايل جديد، استنى موافقة المدرب على الجهاز قبل ما برنامجك يظهر.');
+  if(!o.username) lines.push('الحساب ده قديم ومن غير اسم مستخدم — كلّم مدربك يأكد لك هتدخل بإيه بالظبط.');
+  return lines.join('\n');
+}
 
 function isValidInviteToken(token){
   // create_invite() issues gymk_ + 16 random bytes as hex (32 hex chars).
@@ -107,13 +241,13 @@ REAL.inviteInvalid = urlHadInvalidInvite();
   const saved = pendingInvite();
   if(REAL.inviteToken) savePendingInvite({token: REAL.inviteToken, role:'trainee'});
   else if(saved && saved.token){ REAL.inviteToken = saved.token; REAL.inviteFromStorage = true; }
-  // Role visual state must agree with the lock: a restored pending invite
-  // means trainee is the selected role, never coach.
+  // A legacy invite link lands on the trainee tab with a notice; it never
+  // creates an account by itself anymore.
   if(REAL.inviteToken) REAL.authRole = 'trainee';
 })();
 function syncAuthRole(){
-  if(REAL.inviteToken) REAL.authRole = 'trainee';
-  else if(REAL.authRole !== 'coach' && REAL.authRole !== 'trainee') REAL.authRole = 'coach';
+  if(REAL.authRole !== 'coach' && REAL.authRole !== 'trainee')
+    REAL.authRole = REAL.inviteToken ? 'trainee' : 'coach';
   return REAL.authRole;
 }
 function cancelPendingInvite(){
@@ -123,7 +257,7 @@ function cancelPendingInvite(){
   const p = pendingProfile();
   if(p) savePending(Object.assign({}, p, {role:'coach', invite:null}));
   REAL.authRole = 'coach'; S.mode = 'coach'; S.authError = '';
-  REAL.authMsg = 'اتلغت الدعوة المحفوظة على الجهاز ده ✓ دلوقتي تقدر تدخل كمدرب، أو تفتح لينك دعوة جديد لو وصلك.';
+  REAL.authMsg = 'اتشال لينك الدعوة القديم من الجهاز ده ✓ تقدر تدخل كمدرب من هنا، والمتدرب بيدخل باسم المستخدم وكلمة السر اللي مدربه عملهاله.';
   try{ history.replaceState(null, '', appBase()); }catch(e){}
   render();
 }
@@ -131,8 +265,31 @@ function waE164(raw){
   const d = waNum(raw || '');
   return d ? '+' + d : null;
 }
-function errAr(err){
-  const m = String((err && (err.message || err.code)) || err || '');
+function errAr(err, ctx){
+  const code = String((err && err.code) || '');
+  const m = code + ' ' + String((err && (err.message || err.code)) || err || '');
+  if(/COACH_PENDING_APPROVAL|coachPending/i.test(m)) return 'حساب المدرب لسه مستني موافقة الماستر — أول ما يوافق على حسابك وجهازك هتقدر تدخل لوحتك.';
+  if(/COACH_REJECTED|coachRejected/i.test(m)) return 'طلب حساب المدرب اترفض من الماستر — كلّم إدارة GYMK Coach لو ده غلط.';
+  if(/COACH_NOT_APPROVED/i.test(m)) return 'حساب المدرب لسه مش معتمد من الماستر، فالعملية دي مش متاحة دلوقتي.';
+  if(/MASTER_ONLY/i.test(m)) return 'العملية دي للماستر بس — المدرب ما يقدرش يوافق على حسابه أو جهاز إضافي بنفسه.';
+  if(/profiles_coach_whatsapp_unique|coach_whatsapp.*unique/i.test(m)) return 'رقم الواتساب ده مستخدم في حساب مدرب تاني — كل مدرب له حساب واحد. ادخل بحسابك الأصلي أو كلّم الماستر.';
+  if(/USERNAME_TAKEN|username.*(taken|exists|already)/i.test(m)) return 'اسم المستخدم ده مستخدم قبل كده — اختار اسم مستخدم تاني للمتدرب.';
+  if(/USERNAME_INVALID|INVALID_USERNAME/i.test(m)) return 'اسم المستخدم مش مظبوط — لازم يبقى من 3 لـ 32 حرف، حروف إنجليزي صغيرة وأرقام و . أو _ أو - بس.';
+  if(/ACCESS_DISABLED|ACCOUNT_DISABLED|access_disabled/i.test(m))
+    return ctx === 'coach'
+      ? 'حساب المدرب ده موقوف من الماستر — كلّم إدارة GYMK Coach عشان يفعّله تاني.'
+      : 'حساب المتدرب ده موقوف من المدرب — كلّم مدربك عشان يفعّله تاني.';
+  if(/DEVICE_PENDING/i.test(m)) return 'الجهاز ده لسه مستني موافقة المدرب — أول ما يوافق هتقدر تدخل وتشوف برنامجك.';
+  if(/DEVICE_REJECTED/i.test(m)) return 'المدرب رفض الجهاز ده — كلّمه لو ده موبايلك فعلًا عشان يوافق عليه.';
+  if(/DEVICE_REVOKED/i.test(m)) return 'موافقة الجهاز ده اتلغت من المدرب — كلّمه عشان يوافق على جهازك تاني.';
+  if(/DEVICE_NOT_APPROVED|device.*not approved/i.test(m))
+    return ctx === 'coach'
+      ? 'الجهاز ده مش معتمد لسه — كل مدرب له جهاز واحد، وأي جهاز إضافي لازم موافقة الماستر.'
+      : 'الجهاز ده مش معتمد لسه — استنى موافقة المدرب أو كلّمه يوافق عليه.';
+  if(/MUST_CHANGE_PASSWORD/i.test(m)) return 'لازم تغيّر كلمة السر المؤقتة الأول قبل ما تكمل.';
+  if(/TRAINEE_NOT_FOUND/i.test(m)) return 'المتدرب ده مش موجود أو مش مرتبط بيك — حدّث الصفحة وجرب تاني.';
+  if(/NOT_COACH|COACH_REQUIRED|FORBIDDEN/i.test(m)) return 'العملية دي للمدرب بس، وحسابك الحالي مش مسجل كمدرب على المتدرب ده.';
+  if(/DEVICE_NOT_FOUND/i.test(m)) return 'الجهاز ده مش موجود في الطلبات — حدّث الصفحة، ممكن يكون اتوافق عليه أو اترفض خلاص.';
   if(m.indexOf('INVITE_NOT_FOUND') >= 0) return 'لينك الدعوة مش صح أو اتكتب غلط — اطلب من مدربك يبعتلك اللينك من جديد.';
   if(m.indexOf('INVITE_USED') >= 0) return 'الدعوة دي اتفعّلت قبل كده بحساب تاني — اطلب من مدربك دعوة جديدة.';
   if(m.indexOf('INVITE_EXPIRED') >= 0) return 'الدعوة دي صلاحيتها خلصت — اطلب من مدربك لينك دعوة جديد.';
@@ -141,13 +298,19 @@ function errAr(err){
   if(m.indexOf('COACH_ONLY') >= 0) return 'الدعوات بيعملها حساب المدرب بس.';
   if(m.indexOf('TRAINEE_ONLY') >= 0) return 'انت داخل دلوقتي بحساب مدرب. عشان تفعّل دعوة متدرب سجل خروج وادخل بإيميل المتدرب، أو افتح لينك الدعوة في متصفح خاص/موبايل تاني.';
   if(m.indexOf('WHATSAPP_INVALID') >= 0) return 'رقم الواتساب مش مظبوط — اكتبه بصيغة 0100…';
-  if(/invalid login credentials|invalid.*credentials|wrong password/i.test(m)) return 'الإيميل أو كلمة السر مش صح — راجعهم وجرب تاني. لو لسه ما عملتش كلمة سر للحساب ده، ادخل بلينك الإيميل الأول وبعدين اعمل كلمة سر من إعدادات حسابك.';
+  if(/invalid login credentials|invalid.*credentials|wrong password/i.test(m))
+    return ctx === 'trainee'
+      ? 'اسم المستخدم أو كلمة السر مش صح — راجعهم زي ما المدرب بعتهم لك بالظبط وجرب تاني. لو نسيت كلمة السر، كلّم مدربك يعملك كلمة سر مؤقتة جديدة.'
+      : 'الإيميل أو كلمة السر مش صح — راجعهم وجرب تاني. لو لسه ما عملتش كلمة سر لحسابك، ادخل بلينك الإيميل الأول وبعدين اعمل كلمة سر من إعدادات حسابك.';
   if(/email not confirmed|confirm your email|not confirmed/i.test(m)) return 'الإيميل لسه ما اتأكدش — افتح إيميل التأكيد اللي وصلك ودوس اللينك، وبعدين ارجع ادخل بكلمة السر أو بلينك الدخول.';
   if(/user already registered|already registered|already exists/i.test(m)) return 'الإيميل ده له حساب بالفعل — ادخل بكلمة السر لو كنت عملتها، أو اطلب لينك دخول على الإيميل. نفس الإيميل ما ينفعش يبقى مدرب ومتدرب في نفس الوقت.';
   if(/weak password|password.*(short|weak|least|characters)|should be at least/i.test(m)) return 'كلمة السر ضعيفة أو قصيرة — اعمل كلمة سر 8 حروف على الأقل وفيها حروف وأرقام.';
   if(/same password|different from.*old|new password.*different/i.test(m)) return 'كلمة السر الجديدة لازم تبقى مختلفة عن كلمة السر الحالية.';
   if(/signups? not allowed|signup.*disabled|sign ups are disabled/i.test(m)) return 'إنشاء حسابات جديدة مقفول من إعدادات المشروع دلوقتي — ادخل بلينك الإيميل أو كلم مسؤول التطبيق يفعّل إنشاء الحسابات.';
-  if(/auth session missing|session.*missing|not authenticated|jwt.*expired/i.test(m)) return 'جلسة الدخول خلصت — سجل دخولك تاني بالإيميل وكلمة السر أو بلينك الإيميل.';
+  if(/auth session missing|session.*missing|not authenticated|jwt.*expired/i.test(m))
+    return ctx === 'trainee'
+      ? 'جلسة الدخول خلصت — سجل دخولك تاني باسم المستخدم وكلمة السر.'
+      : 'جلسة الدخول خلصت — سجل دخولك تاني بالإيميل وكلمة السر أو بلينك الإيميل.';
   if(/rate limit|too many|email rate/i.test(m)) return 'طلبات إيميلات الدخول وصلت لحد الإرسال المجاني مؤقتًا — لو عامل كلمة سر لحسابك ادخل بيها دلوقتي، أو استنى شوية واطلب لينك جديد.';
   if(/invalid.*email|email.*invalid/i.test(m)) return 'الإيميل مش مظبوط — راجعه واكتبه صح.';
   if(/token.*expired|otp.*expired|expired/i.test(m)) return 'كود/لينك الدخول صلاحيته خلصت — اطلب واحد جديد.';
@@ -165,7 +328,7 @@ function clearPending(){ try{ localStorage.removeItem('gymk_pending_profile'); }
 /* ---------- email + password helpers ---------- */
 function captureAuthDraft(){
   const d = Object.assign({}, REAL.authDraft || {});
-  const map = {realName:'name', realWhats:'whatsapp', realEmail:'email'};
+  const map = {realName:'name', realWhats:'whatsapp', realEmail:'email', traineeUsername:'username'};
   Object.keys(map).forEach(id => {
     const el = document.getElementById(id);
     if(el) d[map[id]] = el.value;
@@ -177,10 +340,19 @@ function authDraftValue(key, fallback){
   const d = REAL.authDraft || {};
   return d[key] != null && d[key] !== '' ? d[key] : (fallback || '');
 }
-function passwordField(id, label, autocomplete, half){
+function passwordField(id, label, autocomplete, half, withStrength){
   return '<div class="field' + (half ? ' half' : '') + '"><label class="f" for="' + id + '">' + label + '</label>' +
-    '<div class="passWrap"><input class="inp" id="' + id + '" type="password" dir="ltr" placeholder="••••••••" value="" autocomplete="' + autocomplete + '">' +
-    '<button type="button" class="btn sm ghost passToggle" aria-label="إظهار أو إخفاء كلمة السر" ' + A('realTogglePassword', id) + '>إظهار</button></div></div>';
+    '<div class="passWrap"><input class="inp" id="' + id + '" type="password" dir="ltr" placeholder="••••••••" value="" autocomplete="' + autocomplete + '"' +
+    (withStrength ? AIn('realStrength', id) : '') + '>' +
+    '<button type="button" class="btn sm ghost passToggle" aria-label="إظهار أو إخفاء كلمة السر" ' + A('realTogglePassword', id) + '>إظهار</button></div>' +
+    (withStrength ? '<div class="strength" id="' + id + 'Strength" aria-live="polite"></div>' : '') + '</div>';
+}
+function strengthHtml(pw){
+  const st = passwordStrength(pw);
+  if(!pw) return '';
+  const cls = st.score <= 2 ? 'weak' : st.score <= 3 ? 'mid' : 'strong';
+  return '<div class="strengthBar"><i class="' + cls + '" style="width:' + st.pct + '%"></i></div>' +
+    '<span class="small">قوة كلمة السر: <b>' + st.label + '</b></span>';
 }
 function validateNewPassword(password, confirm){
   if(!password) return 'اكتب كلمة السر الأول.';
@@ -190,30 +362,25 @@ function validateNewPassword(password, confirm){
   return '';
 }
 function collectAuthForm(mode){
+  // Coach form only. Trainee accounts are issued by the coach and log in
+  // with username+password; nothing here can create a trainee profile.
   captureAuthDraft();
   const email = fieldVal('realEmail').toLowerCase();
   const name = fieldVal('realName'), whats = fieldVal('realWhats');
-  const manual = document.getElementById('realInviteCode');
-  if(manual && manual.value.trim()){
-    const extracted = extractInviteToken(manual.value);
-    if(!extracted){ S.authError = 'كود الدعوة اللي لصقته مش بصيغة صح — الصق رسالة الدعوة أو اللينك كامل زي ما وصلك من مدربك، أو سيب الخانة فاضية.'; render(); return null; }
-    REAL.inviteToken = extracted; REAL.inviteFromStorage = false; REAL.inviteInvalid = false;
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || isInternalEmail(email)){
+    S.authError = 'اكتب إيميلك الصح كمدرب عشان تقدر تدخل حسابك.'; render(); return null;
   }
-  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){ S.authError = 'اكتب إيميل صح عشان تقدر تدخل حسابك.'; render(); return null; }
-  if(REAL.inviteToken) REAL.authRole = 'trainee';
-  const needsName = mode === 'signup' || REAL.inviteToken || REAL.authRole === 'trainee';
-  if(needsName && name.length < 2){ S.authError = 'اكتب اسمك الأول عشان ملفك يتعمل صح بعد الدخول.'; render(); return null; }
-  if(REAL.inviteToken && !waE164(whats)){ S.authError = 'اكتب رقم الواتساب بتاعك بصيغة 0100… عشان مدربك يقدر يكلمك من جوه التطبيق.'; render(); return null; }
+  if(mode === 'signup' && name.length < 2){ S.authError = 'اكتب اسمك الأول عشان ملف المدرب يتعمل صح.'; render(); return null; }
+  if(mode === 'signup' && !waE164(whats)){ S.authError = 'اكتب رقم واتسابك الصح — كل مدرب له حساب واحد، والماستر بيراجع الطلب برقم الواتساب.'; render(); return null; }
   if(whats && !waE164(whats)){ S.authError = 'رقم الواتساب مش مظبوط — اكتبه بصيغة 0100… أو سيبه فاضي دلوقتي وضيفه في ملفك بعد الدخول.'; render(); return null; }
-  const pending = {role: REAL.inviteToken ? 'trainee' : REAL.authRole, name, whatsapp: whats, email,
-               invite: REAL.inviteToken || null};
+  const pending = {role:'coach', name, whatsapp: whats, email, invite: null};
   savePending(pending);
-  if(REAL.inviteToken) savePendingInvite({token: REAL.inviteToken, role:'trainee', name, whatsapp: whats, email});
-  REAL.authDraft = {name, whatsapp: whats, email};
+  REAL.authDraft = Object.assign({}, REAL.authDraft, {name, whatsapp: whats, email});
   return {email, name, whats, pending};
 }
+
 function clearPasswordInputs(){
-  ['realPassword','realPassword2','setPassword','setPassword2'].forEach(id => {
+  ['realPassword','realPassword2','setPassword','setPassword2','traineePassword','forcePassword','forcePassword2'].forEach(id => {
     const el = document.getElementById(id);
     if(el) el.value = '';
   });
@@ -224,115 +391,173 @@ const _journeyHtml = journeyHtml;
 journeyHtml = function(){ return ''; };
 pilotBanner = function(){
   if(!REAL.configured)
-    return '<div class="noteBox" style="margin-bottom:12px"><b>لسه محتاج إعداد قاعدة البيانات</b> — النسخة دي مش هتشتغل كحسابات حقيقية غير لما يتحط رابط مشروع Supabase والمفتاح العام في config.js وتتظبط إعدادات الدخول بالإيميل. مفيش مزامنة شغالة دلوقتي.</div>';
+    return '<div class="noteBox" style="margin-bottom:12px"><b>لسه محتاج إعداد قاعدة البيانات</b> — النسخة دي مش هتشتغل كحسابات حقيقية غير لما يتحط رابط مشروع Supabase والمفتاح العام في config.js وتتظبط إعدادات الدخول. مفيش مزامنة شغالة دلوقتي.</div>';
   if(REAL.profile && REAL.inviteConflict && REAL.inviteToken)
-    return '<div class="errBox" style="margin-bottom:12px"><b>انت داخل دلوقتي بحساب مدرب.</b> عشان تفعّل دعوة متدرب سجل خروج وادخل بإيميل المتدرب، أو افتح لينك الدعوة في متصفح خاص/موبايل تاني.' +
-      '<div class="row" style="margin-top:10px"><button class="btn sm gold" ' + A('realLogoutInvite') + '>تسجيل خروج وتفعيل الدعوة</button>' +
-      '<button class="btn sm" ' + A('realCopyInviteLink') + '>انسخ لينك الدعوة</button>' +
-      '<button class="btn sm ghost" ' + A('realDismissInvite') + '>تجاهل الدعوة دي</button></div></div>' +
-      '<div class="okBox" style="margin-bottom:12px"><div class="row"><span style="flex:1;min-width:0"><b>حساب حقيقي متزامن ✓</b> ' +
-      esc(REAL.profile.display_name) + ' (' + (REAL.profile.role === 'coach' ? 'مدرب' : 'متدرب') + ')' +
-      (REAL.user && REAL.user.email ? ' • <span dir="ltr">' + esc(REAL.user.email) + '</span>' : '') + '</span>' +
+    return '<div class="errBox" style="margin-bottom:12px"><b>انت داخل دلوقتي بحساب مدرب، وفتحت لينك دعوة قديم.</b> لينكات الدعوة القديمة ما بقتش تعمل حساب متدرب؛ حساب المتدرب بيتعمل من لوحة المدرب باسم مستخدم وكلمة سر مؤقتة، والمتدرب يدخل بيهم من «دخول المتدرب».' +
+      '<div class="row" style="margin-top:10px"><button class="btn sm gold" ' + A('realLogoutInvite') + '>تسجيل خروج ودخول المتدرب</button>' +
+      '<button class="btn sm" ' + A('realCopyInviteLink') + '>انسخ لينك الدعوة القديم</button>' +
+      '<button class="btn sm ghost" ' + A('realDismissInvite') + '>تجاهل اللينك ده</button></div></div>';
+  if(REAL.profile && S.account)
+    return '<div class="okBox" style="margin-bottom:12px"><div class="row"><span style="flex:1;min-width:0"><b>حساب حقيقي متزامن ✓</b> ' +
+      esc(REAL.profile.display_name) + ' (' + roleLabelAr(REAL.profile.role) + ')' +
+      (isCoachLikeProfile(REAL.profile) && REAL.user && REAL.user.email && !isInternalEmail(REAL.user.email)
+        ? ' • <span dir="ltr">' + esc(REAL.user.email) + '</span>' : '') +
+      (REAL.profile.role === 'trainee' && REAL.profile.username
+        ? ' • اسم المستخدم: <span dir="ltr">' + esc(REAL.profile.username) + '</span>' : '') +
+      '</span>' +
       '<button class="btn sm" ' + A('realRefresh') + '>تحديث البيانات</button>' +
       '<button class="btn sm ghost" ' + A('realLogout') + '>تسجيل خروج</button></div></div>';
-  return '<div class="noteBox" style="margin-bottom:12px"><b>GYMK Coach</b> — الدخول بلينك الإيميل أو بكلمة سر، ورقم الواتساب بيتحط في ملفك للتواصل بس ومش هو وسيلة الدخول.</div>';
+  return '<div class="noteBox" style="margin-bottom:12px"><b>GYMK Coach</b> — المدرب يدخل بالإيميل بعد موافقة الماستر على حسابه وجهازه، والمتدرب يدخل باسم المستخدم وكلمة السر اللي مدربه عملهاله. رقم الواتساب للتواصل بس ومش وسيلة دخول.</div>';
 };
 
 /* ---------- auth UI ---------- */
-function roleBtn(role, label, desc, disabled){
-  const on = REAL.authRole === role;
-  return '<button class="card selCard ' + (on ? 'on' : '') + '" style="text-align:right;width:100%" aria-pressed="' + (on ? 'true' : 'false') + '" ' +
-    (disabled ? 'disabled aria-disabled="true"' : A('realRole', role)) + '>' +
-    '<span class="checkDot">✓</span><h3 style="margin:0">' + label + '</h3><span class="small">' + desc + '</span></button>';
+function authTabBtn(tab, label, desc){
+  const on = REAL.authRole === tab;
+  return '<button type="button" role="tab" aria-selected="' + (on ? 'true' : 'false') +
+    '" class="card selCard ' + (on ? 'on' : '') + '" style="text-align:right;width:100%" ' + A('realRole', tab) + '>' +
+    '<span class="checkDot">✓</span><h3 style="margin:4px 0 2px">' + label + '</h3><span class="small">' + desc + '</span></button>';
 }
-vAuth = function(){
-  syncAuthRole();
-  const p = Object.assign({}, pendingInvite() || {}, pendingProfile() || {});
-  if(!REAL.configured){
-    return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>' +
-      '<h1>GYMK Coach</h1><p class="sub">النسخة الحقيقية جاهزة في الكود، ولسه محتاجة ربط قاعدة البيانات عشان الحسابات والدعوات تشتغل بين الموبايلات.</p></section>' +
-      '<section class="card authForm"><h2>إعداد مطلوب قبل التشغيل</h2>' +
-      '<p class="sub">1) إنشاء مشروع Supabase منفصل. 2) تشغيل ملف supabase/schema.sql. 3) تفعيل الدخول بالإيميل وضبط Site URL وRedirect URLs على لينك التطبيق. 4) نسخ Project URL وanon key في config.js.</p>' +
-      (REAL.inviteToken ? '<div class="okBox" style="margin-top:12px">وصلك لينك دعوة ✓ الكود محفوظ في اللينك، وأول ما قاعدة البيانات تتربط هتفتح نفس اللينك وتسجل بإيميلك وتضيف رقم الواتساب بتاعك في ملفك، والدعوة هتربطك بمدربك على طول.</div>' : '') +
-      '<p class="small" style="margin-top:12px">لحد ما الإعداد يخلص، النسخة التجريبية اللايف زي ما هي ومفيش حسابات حقيقية هنا.</p></section></div>';
-  }
-  if(REAL.needsProfile){
-    const role = REAL.inviteToken ? 'trainee' : (p.role || REAL.authRole || 'coach');
-    return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>' +
-      '<h1>كمّل ملفك</h1><p class="sub">دخلت بالإيميل ✓ فاضل اسمك ورقم الواتساب بتاعك عشان الطرف التاني يقدر يكلمك من جوه التطبيق.</p></section>' +
-      '<section class="card authForm">' +
+function gateScreenHtml(){
+  const name = REAL.profile ? esc(String(REAL.profile.display_name || '').split(' ')[0]) : '';
+  const head = '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>';
+  const foot = '</section></div>';
+  const actions = '<div class="row" style="justify-content:center;margin-top:16px">' +
+    '<button class="btn pri" ' + (REAL.busy ? 'disabled ' : '') + A('realGateRefresh') + '>حدّث وحاول تاني</button>' +
+    '<button class="btn ghost" ' + A('realLogout') + '>تسجيل خروج</button></div>';
+  if(REAL.gate === 'mustChange'){
+    return head + '<h1>غيّر كلمة السر المؤقتة</h1>' +
+      '<p class="sub" style="max-width:560px;margin:0 auto">أهلًا يا ' + name + ' — لازم تعمل كلمة سر جديدة من اختيارك قبل ما تكمل. كلمة السر المؤقتة اللي اتبعتت لك مش هتفضل شغالة بعد التغيير.</p></section>' +
+      '<section class="card authForm" style="margin-top:14px">' +
       (S.authError ? '<div class="errBox">' + esc(S.authError) + '</div>' : '') +
-      '<p class="sub">حسابك هيبقى: <b>' + (role === 'coach' ? 'مدرب' : 'متدرب') + '</b>' +
-      (REAL.inviteToken ? ' — وبعد حفظ الملف، الدعوة هتربطك بمدربك على طول.' : '') + '</p>' +
-      '<div class="row">' + authField('realName', 'اسمك', role === 'coach' ? 'مثال: كابتن إسلام' : 'اسمك اللي المدرب هيشوفه', 'text', p.name || '', 1) +
-      authField('realWhats', 'رقم الواتساب (للتواصل)', '0100…', 'tel', p.whatsapp || '', 1) + '</div>' +
-      '<p class="small" style="margin:10px 0">رقم الواتساب مش وسيلة دخول ومش بيظهر غير للمدرب/المتدرب المرتبط بيك بس. الدخول دايمًا بالإيميل.</p>' +
-      '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + A('realSaveProfile') + '>احفظ ملفي وادخل</button>' +
-      (REAL.inviteToken ? '<button class="btn gold" style="width:100%;margin-top:8px" ' + A('realCancelInvite') + '>إلغاء الدعوة دي والدخول كمدرب</button>' : '') +
+      (REAL.authMsg ? '<div class="okBox" style="margin-bottom:12px">' + esc(REAL.authMsg) + '</div>' : '') +
+      '<div class="row">' + passwordField('forcePassword', 'كلمة السر الجديدة', 'new-password', 1, true) +
+      passwordField('forcePassword2', 'أكد كلمة السر الجديدة', 'new-password', 1) + '</div>' +
+      '<p class="small" style="margin:0 0 10px">8 حروف على الأقل وفيها حروف وأرقام، وما تستخدمهاش في حسابات تانية. احفظها في مكان آمن — لو نسيتها، ' + (REAL.profile && REAL.profile.role === 'coach' ? 'الماستر هو اللي يعملك كلمة سر مؤقتة جديدة' : 'مدربك هو اللي يعملك كلمة سر مؤقتة جديدة') + '.</p>' +
+      '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realForcePassword') + '>احفظ كلمة السر الجديدة وكمّل</button>' +
       '<button class="btn ghost" style="width:100%;margin-top:8px" ' + A('realLogout') + '>تسجيل خروج</button>' +
       '</section></div>';
   }
+  const map = {
+    coachPending: ['حسابك مستني موافقة الماستر', 'طلب حساب المدرب وصل ✓ وجهازك الحالي (' + esc(REAL.deviceLabel) + ') اتسجل مع الطلب. لوحة المدرب والمتدربين والبرامج مش هتظهر غير لما الماستر يوافق على حسابك وجهازك الأول. كل مدرب له حساب واحد وجهاز واحد افتراضيًا.'],
+    coachRejected: ['طلب حساب المدرب اترفض', 'الماستر رفض طلب حساب المدرب ده، فلوحة المدرب مش متاحة. لو ده غلط أو عندك حساب مدرب تاني، كلّم إدارة GYMK Coach وادخل بحسابك الأصلي.'],
+    coachDisabled: ['حساب المدرب موقوف', 'الماستر وقّف دخول حساب المدرب ده. بياناتك ومتدربينك محفوظة، بس اللوحة مش هتفتح غير لما الماستر يفعّل حسابك تاني.'],
+    coachDevicePending: ['الجهاز ده مستني موافقة الماستر', 'دخلت بحساب المدرب صح ✓ بس الجهاز ده (' + esc(REAL.deviceLabel) + ') مش هو الجهاز المعتمد. كل مدرب له جهاز واحد افتراضيًا، ولو عايز تفتح من لاب أو موبايل تاني لازم الماستر يوافق — يا إما كبديل للجهاز القديم أو كجهاز إضافي. لحد الموافقة، بيانات المدرب مش هتظهر من الجهاز ده.'],
+    coachDeviceRejected: ['الماستر رفض الجهاز ده', 'طلب الجهاز ده (' + esc(REAL.deviceLabel) + ') اترفض من الماستر. ادخل من جهازك المعتمد، أو كلّم الماستر لو غيرت جهازك فعلًا.'],
+    coachDeviceRevoked: ['موافقة الجهاز ده اتلغت', 'الماستر لغى موافقة الجهاز ده (' + esc(REAL.deviceLabel) + ')، فلوحة المدرب مش هتظهر منه. ادخل من جهازك المعتمد أو اطلب موافقة الماستر على الجهاز الجديد.'],
+    disabled: ['حسابك موقوف مؤقتًا', 'المدرب وقّف دخول الحساب ده. برنامجك وتسجيلاتك محفوظة، بس مش هتقدر تدخل غير لما المدرب يفعّل حسابك تاني — كلّمه واتساب أو تليفون.'],
+    pending: ['الجهاز ده مستني موافقة المدرب', 'دخلت باسم المستخدم وكلمة السر صح ✓ بس الجهاز ده (' + esc(REAL.deviceLabel) + ') لسه مش معتمد. أول ما مدربك يوافق على الجهاز من لوحته، دوس «حدّث وحاول تاني» وبرنامجك هيظهر على طول.'],
+    rejected: ['الجهاز ده اترفض', 'المدرب رفض طلب الجهاز ده (' + esc(REAL.deviceLabel) + '). لو ده موبايلك فعلًا، كلّم مدربك يراجع الطلب ويوافق على جهازك، وبعدها دوس «حدّث وحاول تاني».'],
+    revoked: ['موافقة الجهاز ده اتلغت', 'المدرب لغى موافقة الجهاز ده (' + esc(REAL.deviceLabel) + ')، فبرنامجك مش هيظهر منه. كلّم مدربك يوافق على جهازك تاني، وبعدها دوس «حدّث وحاول تاني».'],
+    deviceError: ['ما قدرناش نتأكد من الجهاز', (REAL.gateMsg || 'حصلت مشكلة واحنا بنسجل جهازك.') + ' اتأكد من النت ودوس «حدّث وحاول تاني»، ولو فضلت كده كلّم مدربك.']
+  };
+  const g = map[REAL.gate] || map.deviceError;
+  return head + '<h1>' + g[0] + '</h1><p class="sub" style="max-width:560px;margin:0 auto">' + g[1] + '</p></section>' +
+    '<section class="card authForm" style="margin-top:14px;text-align:center">' +
+    (S.authError ? '<div class="errBox">' + esc(S.authError) + '</div>' : '') +
+    '<p class="sub">حسابك: <b>' + esc(REAL.profile ? REAL.profile.display_name : '') + '</b>' +
+    (REAL.profile && REAL.profile.username ? ' • اسم المستخدم: <span dir="ltr">' + esc(REAL.profile.username) + '</span>' : '') +
+    (REAL.profile && REAL.profile.role === 'coach' ? ' • حد الأجهزة المعتمدة: ' + esc(REAL.profile.allowed_device_limit || 1) : '') + '</p>' +
+    actions + foot;
+}
+vAuth = function(){
+  syncAuthRole();
+  const p = pendingProfile() || {};
+  if(!REAL.configured){
+    return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>' +
+      '<h1>GYMK Coach</h1><p class="sub">النسخة الحقيقية جاهزة في الكود، ولسه محتاجة ربط قاعدة البيانات عشان الحسابات تشتغل بين الموبايلات.</p></section>' +
+      '<section class="card authForm"><h2>إعداد مطلوب قبل التشغيل</h2>' +
+      '<p class="sub">1) إنشاء مشروع Supabase منفصل. 2) تشغيل ملفات supabase SQL ونشر Edge Function إنشاء حسابات المتدربين. 3) تفعيل الدخول بالإيميل للمدرب وضبط Site URL وRedirect URLs على لينك التطبيق. 4) نسخ Project URL وanon key في config.js.</p>' +
+      (REAL.inviteToken ? '<div class="okBox" style="margin-top:12px">فتحت لينك دعوة قديم — حساب المتدرب بيتعمل من مدربه باسم مستخدم وكلمة سر مؤقتة، والمتدرب بيدخل بيهم من «دخول المتدرب».</div>' : '') +
+      '<p class="small" style="margin-top:12px">لحد ما الإعداد يخلص، مفيش حسابات حقيقية هنا.</p></section></div>';
+  }
+  if(REAL.gate && REAL.profile) return gateScreenHtml();
+  if(REAL.needsProfile){
+    const internal = REAL.user && isInternalEmail(REAL.user.email);
+    if(internal){
+      // A trainee login without a profile: never auto-create one here.
+      return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>' +
+        '<h1>حسابك لسه مش مكتمل</h1><p class="sub" style="max-width:560px;margin:0 auto">دخلت باسم المستخدم وكلمة السر، بس ملف المتدرب بتاعك لسه مش مربوط بمدرب. حساب المتدرب بيتعمل ويتربط من لوحة المدرب — كلّم مدربك يكمل إعداد حسابك، وبعدها سجل خروج وادخل تاني بنفس اسم المستخدم وكلمة السر.</p></section>' +
+        '<section class="card authForm" style="margin-top:14px">' +
+        (S.authError ? '<div class="errBox">' + esc(S.authError) + '</div>' : '') +
+        '<button class="btn pri" style="width:100%;padding:15px" ' + A('realGateRefresh') + '>حدّث وحاول تاني</button>' +
+        '<button class="btn ghost" style="width:100%;margin-top:8px" ' + A('realLogout') + '>تسجيل خروج</button>' +
+        '</section></div>';
+    }
+    return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>' +
+      '<h1>كمّل طلب حساب المدرب</h1><p class="sub">دخلت بالإيميل ✓ فاضل اسمك ورقم الواتساب بتاعك. بعد الحفظ حسابك وجهازك الحالي هيستنوا موافقة الماستر قبل ما لوحة المدرب تفتح.</p></section>' +
+      '<section class="card authForm">' +
+      (S.authError ? '<div class="errBox">' + esc(S.authError) + '</div>' : '') +
+      '<p class="sub">حسابك هيبقى: <b>مدرب مستني موافقة الماستر</b> — كل مدرب له حساب واحد وجهاز واحد افتراضيًا، وبعد الموافقة هتعمل من لوحتك حساب لكل متدرب باسم مستخدم وكلمة سر مؤقتة.</p>' +
+      '<div class="row">' + authField('realName', 'اسمك كمدرب', 'مثال: كابتن إسلام', 'text', p.name || '', 1) +
+      authField('realWhats', 'رقم الواتساب (للتواصل)', '0100…', 'tel', p.whatsapp || '', 1) + '</div>' +
+      '<p class="small" style="margin:10px 0">رقم الواتساب مش وسيلة دخول ومش بيظهر غير للمتدربين المرتبطين بيك. دخولك دايمًا بالإيميل.</p>' +
+      '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + A('realSaveProfile') + '>ابعت طلب حساب المدرب للماستر</button>' +
+      '<button class="btn ghost" style="width:100%;margin-top:8px" ' + A('realLogout') + '>تسجيل خروج</button>' +
+      '</section></div>';
+  }
+  const inviteNotice = REAL.inviteToken
+    ? '<section class="card" style="margin-top:14px;border-color:rgba(251,191,36,.5)"><h2>فتحت لينك دعوة قديم</h2>' +
+      '<p class="sub">لينكات الدعوة القديمة ما بقتش تعمل حساب متدرب. حساب المتدرب بيتعمل من مدربه باسم مستخدم وكلمة سر مؤقتة، والمتدرب بيدخل بيهم من تبويب <b>«دخول المتدرب»</b> تحت، وأول مرة بيغيّر كلمة السر. لو مدربك لسه ما بعتلكش اسم المستخدم وكلمة السر المؤقتة، كلّمه يبعتهم لك.</p>' +
+      '<div class="row" style="margin-top:10px"><button class="btn gold" ' + A('realRole','trainee') + '>روح لدخول المتدرب</button>' +
+      '<button class="btn ghost" ' + A('realCancelInvite') + '>تجاهل اللينك ده</button></div></section>'
+    : (REAL.inviteInvalid
+      ? '<section class="card" style="margin-top:14px;border-color:rgba(251,191,36,.5)"><h2>اللينك ده مش بصيغة صح</h2>' +
+        '<p class="sub">الكود اللي في اللينك مش كود دعوة حقيقي. المدرب يدخل بالإيميل من تبويب «دخول المدرب»، والمتدرب يدخل باسم المستخدم وكلمة السر اللي مدربه عملهاله من تبويب «دخول المتدرب».</p>' +
+        '<button class="btn gold" style="width:100%;margin-top:10px" ' + A('realCancelInvite') + '>تجاهل اللينك ده</button></section>'
+      : '');
+  const coachForm =
+    '<div class="authModes" role="tablist" aria-label="طريقة دخول المدرب">' +
+      '<button type="button" class="btn ' + (REAL.authMode === 'magic' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','magic') + '>لينك الإيميل</button>' +
+      '<button type="button" class="btn ' + (REAL.authMode === 'password' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','password') + '>الدخول بكلمة سر</button>' +
+      '<button type="button" class="btn ' + (REAL.authMode === 'signup' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','signup') + '>حساب مدرب جديد</button>' +
+    '</div><div class="row">' +
+      authField('realName', 'اسمك كمدرب', 'مثال: كابتن إسلام', 'text', authDraftValue('name', p.name || ''), 1) +
+      authField('realWhats', 'رقم الواتساب (للتواصل)', '0100…', 'tel', authDraftValue('whatsapp', p.whatsapp || ''), 1) +
+    '</div><div class="row">' +
+      authField('realEmail', 'إيميل المدرب (وسيلة الدخول)', 'you@example.com', 'email', authDraftValue('email', p.email || ''), 1) +
+    '</div>' +
+    (REAL.authMode === 'password'
+      ? '<div class="row">' + passwordField('realPassword', 'كلمة سر المدرب', 'current-password', 1) + '</div>' +
+        '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordLogin') + '>ادخل لوحة المدرب بكلمة السر</button>' +
+        '<p class="small" style="margin:12px 0 6px">لو لسه ما عملتش كلمة سر لحسابك كمدرب، ادخل مرة بلينك الإيميل وبعدين اعملها من <b>إعدادات حسابك</b> في لوحتك.</p>'
+      : REAL.authMode === 'signup'
+      ? '<div class="row">' + passwordField('realPassword', 'اعمل كلمة سر للمدرب', 'new-password', 1, true) +
+        passwordField('realPassword2', 'أكد كلمة السر', 'new-password', 1) + '</div>' +
+        '<p class="small" style="margin:0 0 10px">كلمة السر 8 حروف على الأقل وفيها حروف وأرقام، وما تستخدمهاش في حسابات تانية. ده طلب حساب مدرب جديد: الماستر لازم يوافق على حسابك وجهازك الأول قبل ما اللوحة تفتح، وكل مدرب له حساب واحد وجهاز واحد افتراضيًا.</p>' +
+        '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordSignup') + '>ابعت طلب حساب مدرب جديد</button>' +
+        '<p class="small" style="margin:12px 0 6px">حسب إعدادات المشروع، ممكن يوصلك إيميل تأكيد ولازم تدوس اللينك اللي فيه قبل أول دخول. بعد الدخول هتستنى موافقة الماستر.</p>'
+      : '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realSendEmail') + '>ابعت لي لينك دخول المدرب على الإيميل</button>' +
+        '<p class="small" style="margin:12px 0 6px">هيوصلك إيميل فيه <b>لينك دخول</b> — افتحه من نفس الموبايل والمتصفح وهتدخل لوحة المدرب على طول. بعد ما تدخل تقدر تعمل كلمة سر من إعدادات حسابك عشان تدخل بعد كده من غير إيميلات.</p>');
+  const traineeForm =
+    '<div class="row"><div class="field half"><label class="f" for="traineeUsername">اسم المستخدم</label>' +
+    '<input class="inp" id="traineeUsername" type="text" dir="ltr" style="text-align:left" placeholder="username" value="' +
+    esc(authDraftValue('username', '')) + '" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false"></div>' +
+    passwordField('traineePassword', 'كلمة السر', 'current-password', 1) + '</div>' +
+    '<button class="btn gold" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realTraineeLogin') + '>ادخل حسابي كمتدرب</button>' +
+    '<p class="small" style="margin:12px 0 6px">حساب المتدرب بيتعمل من مدربه — مفيش تسجيل حساب جديد ولا لينك إيميل للمتدرب. ادخل باسم المستخدم وكلمة السر اللي مدربك بعتهم لك، وأول مرة هتغيّر كلمة السر المؤقتة. لو دخلت من موبايل جديد، هتستنى موافقة المدرب على الجهاز. نسيت كلمة السر؟ كلّم مدربك يعملك كلمة سر مؤقتة جديدة.</p>';
   return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>' +
-    '<h1>GYMK Coach</h1><p class="sub" style="max-width:640px;margin:0 auto">منظومة واحدة بحسابين: المدرب يدير متدربينه ويبعت برامجهم، والمتدرب يستلم برنامجه ويسجل تمرينه من موبايله. ادخل بلينك الإيميل أو بكلمة سر، ورقم الواتساب بيتحط في الملف للتواصل بس.</p></section>' +
-    (REAL.inviteToken
-      ? '<section class="card" style="margin-top:14px;border-color:rgba(251,191,36,.5)"><h2>' +
-        (REAL.inviteFromStorage ? 'في دعوة محفوظة على الجهاز ده' : 'وصلك لينك دعوة من مدربك ✓') + '</h2>' +
-        '<p class="sub">الدعوة دي بتفعّل حساب <b>متدرب</b> بس، واختيار الدور مقفول على المتدرب طول ما هي محفوظة. سجّل أو ادخل بإيميلك انت — لازم يكون إيميل مختلف عن إيميل المدرب — وضيف اسمك ورقم الواتساب بتاعك في ملفك، وبعدها الدعوة هتربطك بمدربك على طول ويظهر برنامجك هنا أول ما يبعته. رقم الواتساب للتواصل مع مدربك بس ومش هو وسيلة الدخول.</p>' +
-        '<button class="btn gold" style="width:100%;margin-top:10px" ' + A('realCancelInvite') + '>إلغاء الدعوة دي والدخول كمدرب</button>' +
-        '<p class="small" style="margin-top:8px">لو اللينك ده مش بتاعك أو فتحته بالغلط، دوس إلغاء وهتقدر تختار مدرب وتسجل من نفس اللينك الأساسي.</p></section>'
-      : (REAL.inviteInvalid
-        ? '<section class="card" style="margin-top:14px;border-color:rgba(251,191,36,.5)"><h2>لينك الدعوة ده مش بصيغة صح</h2>' +
-          '<p class="sub">الكود اللي في اللينك مش كود دعوة حقيقي، فمش هيتحفظ ومش هيقفل اختيار الدور. تقدر تدخل كمدرب عادي، أو تطلب من مدربك يبعت لينك الدعوة الصح.</p>' +
-          '<button class="btn gold" style="width:100%;margin-top:10px" ' + A('realCancelInvite') + '>إلغاء الدعوة دي والدخول كمدرب</button></section>'
-        : '')) +
+    '<h1>GYMK Coach</h1><p class="sub" style="max-width:640px;margin:0 auto">منظومة واحدة بحسابين: المدرب يدير متدربينه ويعمل لكل متدرب حسابه ويبعت برنامجه، والمتدرب يستلم برنامجه ويسجل تمرينه من موبايله.</p></section>' +
+    inviteNotice +
     '<section class="card authForm" style="margin-top:14px">' +
     (S.authError ? '<div class="errBox">' + esc(S.authError) + '</div>' : '') +
     (REAL.authMsg ? '<div class="okBox" style="margin-bottom:12px">' + esc(REAL.authMsg) + '</div>' : '') +
-    '<div class="grid two" style="margin-bottom:14px">' +
-      (REAL.inviteToken
-        ? roleBtn('trainee', 'أنا متدرب ✓', 'اختيار مقفول على المتدرب لأنك فاتح لينك دعوة. استخدم إيميلك انت، مش إيميل المدرب.') +
-          roleBtn('coach', 'أنا مدرب', 'مش متاح وانت مفعّل دعوة متدرب. لو عايز تدخل كمدرب، دوس «إلغاء الدعوة دي والدخول كمدرب» فوق.', true)
-        : roleBtn('coach', 'أنا مدرب', 'لوحة متدربينك، دعوات بلينك واتساب، منشئ برامج، ومساعد بيقترح وانت تقرر.') +
-          roleBtn('trainee', 'أنا متدرب', 'برنامجك وبريفه وشرح التمارين وتسجيل أوزانك، مرتبط بمدربك بلينك الدعوة.')) +
+    '<div class="grid two authTabs" role="tablist" aria-label="دخول المدرب أو المتدرب" style="margin-bottom:14px">' +
+      authTabBtn('coach', 'دخول المدرب', 'بالإيميل بعد موافقة الماستر على الحساب والجهاز، أو ابعت طلب مدرب جديد.') +
+      authTabBtn('trainee', 'دخول المتدرب', 'باسم المستخدم وكلمة السر اللي مدربك عملهم لك بس.') +
     '</div>' +
-    '<div class="authModes" role="tablist" aria-label="طريقة الدخول">' +
-      '<button type="button" class="btn ' + (REAL.authMode === 'magic' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','magic') + '>لينك الإيميل</button>' +
-      '<button type="button" class="btn ' + (REAL.authMode === 'password' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','password') + '>الدخول بكلمة سر</button>' +
-      '<button type="button" class="btn ' + (REAL.authMode === 'signup' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','signup') + '>حساب جديد بكلمة سر</button>' +
-    '</div><div class="row">' +
-      authField('realName', 'اسمك', REAL.authRole === 'coach' ? 'مثال: كابتن إسلام' : 'اسمك اللي المدرب هيشوفه', 'text', authDraftValue('name', p.name || ''), 1) +
-      authField('realWhats', 'رقم الواتساب (للتواصل)', '0100…', 'tel', authDraftValue('whatsapp', p.whatsapp || ''), 1) +
-    '</div><div class="row">' +
-      authField('realEmail', 'الإيميل (وسيلة الدخول)', 'you@example.com', 'email', authDraftValue('email', p.email || ''), 1) +
-    '</div>' +
-    (REAL.authMode === 'password'
-      ? '<div class="row">' + passwordField('realPassword', 'كلمة السر', 'current-password', 1) + '</div>' +
-        '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordLogin') + '>ادخل بكلمة السر</button>' +
-        '<p class="small" style="margin:12px 0 6px">دي أسرع طريقة للتبديل بين حساب المدرب والمتدرب من غير ما تستنى إيميلات دخول. لو لسه ما عملتش كلمة سر لحسابك، ادخل مرة بلينك الإيميل وبعدين اعملها من <b>إعدادات حسابك</b> تحت في صفحتك.</p>'
-      : REAL.authMode === 'signup'
-      ? '<div class="row">' + passwordField('realPassword', 'اعمل كلمة سر', 'new-password', 1) +
-        passwordField('realPassword2', 'أكد كلمة السر', 'new-password', 1) + '</div>' +
-        '<p class="small" style="margin:0 0 10px">كلمة السر 8 حروف على الأقل وفيها حروف وأرقام، وما تستخدمهاش في حسابات تانية.</p>' +
-        '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordSignup') + '>اعمل حسابي بكلمة سر</button>' +
-        '<p class="small" style="margin:12px 0 6px">حسب إعدادات المشروع، ممكن يوصلك إيميل تأكيد ولازم تدوس اللينك اللي فيه قبل أول دخول بكلمة السر. لو دخلت على طول، الدعوة المحفوظة هتتفعّل بعد إنشاء ملفك.</p>'
-      : '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realSendEmail') + '>ابعت لي لينك الدخول على الإيميل</button>' +
-        '<p class="small" style="margin:12px 0 6px">هيوصلك إيميل فيه <b>لينك دخول</b> — افتحه من نفس الموبايل والمتصفح وهتدخل على طول. مفيش كود أرقام في الإيميل حاليًا. بعد ما تدخل تقدر تعمل كلمة سر من إعدادات حسابك عشان تدخل بعد كده من غير إيميلات.</p>') +
-    (REAL.authRole === 'trainee'
-      ? '<label class="f" style="margin-top:14px">' + (REAL.inviteToken ? 'كود الدعوة محفوظ من اللينك ✓ لو عايز تغيّره الصق لينك أو كود تاني هنا' : 'عندك لينك أو كود دعوة من مدربك؟ الصقه هنا أو افتح لينك الدعوة نفسه') + '</label>' +
-        '<input class="inp" id="realInviteCode" placeholder="الصق رسالة الدعوة أو اللينك أو الكود gymk_…" value="">'
-      : '') +
+    (REAL.authRole === 'trainee' ? traineeForm : coachForm) +
     '</section></div>';
 };
+
 
 async function signInEmail(){
   const form = collectAuthForm('magic');
   if(!form) return;
   REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري إرسال لينك الدخول…'; render();
-  const redirectTo = REAL.inviteToken ? inviteLink(REAL.inviteToken) : appBase();
-  const {error} = await REAL.sb.auth.signInWithOtp({email: form.email, options:{emailRedirectTo: redirectTo, shouldCreateUser:true}});
+  const {error} = await REAL.sb.auth.signInWithOtp({email: form.email, options:{emailRedirectTo: appBase(), shouldCreateUser:true}});
   REAL.busy = false;
   if(error){ S.authError = errAr(error); REAL.authMsg = ''; }
-  else REAL.authMsg = 'اتبعت لينك الدخول لإيميلك ✓ افتح الإيميل من نفس الموبايل والمتصفح ودوس اللينك، وهتدخل على طول' + (REAL.inviteToken ? ' والدعوة محفوظة وهتتفعّل بعد إنشاء ملف المتدرب.' : '.') + ' بص في الـ Spam لو ما وصلش في دقيقة. لو عامل كلمة سر لحسابك، تقدر تدخل بيها من تبويب «الدخول بكلمة سر» من غير ما تستنى الإيميل.';
+  else REAL.authMsg = 'اتبعت لينك دخول المدرب لإيميلك ✓ افتح الإيميل من نفس الجهاز والمتصفح ودوس اللينك. لو ده حساب مدرب جديد أو جهاز جديد، هتستنى موافقة الماستر قبل ما اللوحة تفتح. بص في الـ Spam لو ما وصلش في دقيقة.';
   render();
 }
 async function signInPassword(){
@@ -360,13 +585,13 @@ async function signUpPassword(){
   const invalid = validateNewPassword(password, confirm);
   if(invalid){ S.authError = invalid; render(); return; }
   REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري إنشاء حسابك…'; render();
-  const redirectTo = REAL.inviteToken ? inviteLink(REAL.inviteToken) : appBase();
+  const redirectTo = appBase();
   const {data, error} = await REAL.sb.auth.signUp({
     email: form.email,
     password,
     options: {
       emailRedirectTo: redirectTo,
-      data: {role: form.pending.role, display_name: form.name, whatsapp: form.whats || null}
+      data: {role:'coach', display_name: form.name, whatsapp: form.whats || null}
     }
   });
   REAL.busy = false;
@@ -383,9 +608,62 @@ async function signUpPassword(){
     return;
   }
   REAL.authMode = 'password';
-  REAL.authMsg = 'اتعمل الحساب ✓ ممكن يكون مطلوب تأكيد الإيميل قبل أول دخول: افتح إيميل التأكيد ودوس اللينك اللي فيه، وبعدين ارجع ادخل من تبويب «الدخول بكلمة سر» بنفس الإيميل وكلمة السر.' +
-    (REAL.inviteToken ? ' دعوة المدرب محفوظة على الجهاز ده وهتتفعّل بعد دخولك وإنشاء ملف المتدرب.' : '');
+  REAL.authMsg = 'اتبعت طلب حساب المدرب ✓ ممكن يكون مطلوب تأكيد الإيميل قبل أول دخول: افتح إيميل التأكيد ودوس اللينك، وبعدين ادخل بنفس الإيميل وكلمة السر. حسابك وجهازك الأول هيستنوا موافقة الماستر قبل ما اللوحة تفتح.';
   render();
+}
+async function signInTrainee(){
+  captureAuthDraft();
+  const username = normalizeUsername(fieldVal('traineeUsername'));
+  const uErr = usernameError(username);
+  if(uErr){ S.authError = uErr; render(); return; }
+  const passwordEl = document.getElementById('traineePassword');
+  const password = passwordEl ? passwordEl.value : '';
+  if(!password){ S.authError = 'اكتب كلمة السر اللي مدربك بعتها لك عشان تدخل.'; render(); return; }
+  REAL.authDraft = Object.assign({}, REAL.authDraft, {username});
+  REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري الدخول باسم المستخدم…'; render();
+  const {data, error} = await REAL.sb.auth.signInWithPassword({email: internalEmail(username), password});
+  REAL.busy = false;
+  clearPasswordInputs();
+  if(error){ S.authError = errAr(error, 'trainee'); REAL.authMsg = ''; render(); return; }
+  REAL.user = data && data.user ? data.user : REAL.user;
+  REAL.authMsg = '';
+  await loadAccount(true);
+}
+async function submitForcedPassword(){
+  if(!REAL.user || !REAL.profile){ toast('سجل دخولك الأول'); return; }
+  const passwordEl = document.getElementById('forcePassword');
+  const confirmEl = document.getElementById('forcePassword2');
+  const password = passwordEl ? passwordEl.value : '';
+  const confirm = confirmEl ? confirmEl.value : '';
+  if(!REAL.passwordChangedPendingComplete){
+    const invalid = validateNewPassword(password, confirm);
+    if(invalid){ S.authError = invalid; render(); return; }
+  }
+  REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري حفظ كلمة السر الجديدة…'; render();
+  try{
+    if(!REAL.passwordChangedPendingComplete){
+      const {error} = await REAL.sb.auth.updateUser({password});
+      if(error) throw error;
+      REAL.passwordChangedPendingComplete = true;
+    }
+    const {error: rpcError} = await REAL.sb.rpc('complete_password_change');
+    if(rpcError) throw rpcError;
+    REAL.passwordChangedPendingComplete = false;
+    if(REAL.profile) REAL.profile.must_change_password = false;
+    REAL.gate = null; REAL.authMsg = ''; REAL.busy = false;
+    clearPasswordInputs();
+    toast(REAL.profile && REAL.profile.role === 'coach'
+      ? 'اتغيّرت كلمة السر ✓ كمّل دخول المدرب بكلمة السر الجديدة'
+      : 'اتغيّرت كلمة السر ✓ من دلوقتي ادخل باسم المستخدم وكلمة السر الجديدة');
+    await loadAccount(true);
+  }catch(err){
+    REAL.busy = false;
+    S.authError = REAL.passwordChangedPendingComplete
+      ? 'كلمة السر اتغيّرت، بس تأكيد التغيير ما كملش: ' + errAr(err, 'trainee') + ' دوس «احفظ كلمة السر الجديدة وكمّل» تاني عشان نكمل التأكيد من غير ما تغيّرها من جديد.'
+      : errAr(err, REAL.profile && REAL.profile.role === 'coach' ? 'coach' : 'trainee');
+    REAL.authMsg = '';
+    render();
+  }
 }
 async function setAccountPassword(){
   if(!REAL.user || !REAL.profile){ toast('سجل دخولك الأول عشان تعمل كلمة سر لحسابك'); return; }
@@ -402,35 +680,39 @@ async function setAccountPassword(){
   clearPasswordInputs();
   if(error){ REAL.passwordError = errAr(error); render(); return; }
   REAL.passwordError = '';
-  REAL.passwordMsg = 'اتحفظت كلمة سر حسابك ✓ من المرة الجاية تقدر تسجل خروج وتدخل بإيميلك وكلمة السر على طول، من غير لينك إيميل.';
+  REAL.passwordMsg = REAL.profile.role === 'trainee'
+    ? 'اتحفظت كلمة سر حسابك ✓ من المرة الجاية ادخل باسم المستخدم وكلمة السر الجديدة على طول.'
+    : 'اتحفظت كلمة سر حسابك ✓ من المرة الجاية تقدر تسجل خروج وتدخل بإيميلك وكلمة السر على طول، من غير لينك إيميل.';
   render();
   toast('اتحفظت كلمة السر ✓ تقدر تدخل بيها من المرة الجاية');
 }
 async function saveProfile(preset){
+  // Coach profile only. Trainee profiles are created by the coach through
+  // the coach-trainee-admin Edge Function; this path must never create one.
+  if(REAL.user && isInternalEmail(REAL.user.email)){
+    S.authError = 'حساب المتدرب بيتعمل ويتربط من لوحة المدرب — كلّم مدربك يكمل إعداد حسابك.';
+    REAL.needsProfile = true; render(); return false;
+  }
   const p = preset || pendingProfile() || {};
-  const role = REAL.inviteToken ? 'trainee' : (p.role || REAL.authRole || 'coach');
   const name = (preset ? p.name : fieldVal('realName') || p.name || '').trim();
   const whatsRaw = preset ? p.whatsapp : fieldVal('realWhats') || p.whatsapp || '';
-  if(name.length < 2){ S.authError = 'اكتب اسمك الأول.'; REAL.needsProfile = true; render(); return false; }
-  if(whatsRaw && !waE164(whatsRaw)){ S.authError = 'رقم الواتساب مش مظبوط — اكتبه بصيغة 0100…'; REAL.needsProfile = true; render(); return false; }
-  const row = {id: REAL.user.id, role, display_name: name, whatsapp_e164: waE164(whatsRaw)};
+  if(name.length < 2){ S.authError = 'اكتب اسمك كمدرب الأول.'; REAL.needsProfile = true; render(); return false; }
+  if(!waE164(whatsRaw)){ S.authError = 'اكتب رقم واتسابك الصح بصيغة 0100… — كل مدرب له حساب واحد والماستر بيراجع الطلب بالرقم ده.'; REAL.needsProfile = true; render(); return false; }
+  const row = {id: REAL.user.id, role:'coach', display_name: name, whatsapp_e164: waE164(whatsRaw)};
   const {data, error} = await REAL.sb.from('profiles').insert(row).select().single();
   if(error){
-    if(String(error.code) === '23505'){ /* profile already exists */
+    if(String(error.code) === '23505'){
       const got = await REAL.sb.from('profiles').select('*').eq('id', REAL.user.id).maybeSingle();
-      if(got.data){
-        REAL.profile = got.data; REAL.needsProfile = false;
-        if(REAL.inviteToken && got.data.role !== 'trainee'){
-          REAL.inviteConflict = true; S.authError = errAr(new Error('TRAINEE_ONLY'));
-        }
-        return true;
-      }
+      if(got.data){ REAL.profile = got.data; REAL.needsProfile = false; return true; }
+      S.authError = 'رقم الواتساب ده مستخدم في حساب مدرب تاني — كل مدرب له حساب واحد. ادخل بحسابك الأصلي أو كلّم الماستر.';
+      REAL.needsProfile = true; render(); return false;
     }
     S.authError = errAr(error); REAL.needsProfile = true; render(); return false;
   }
   REAL.profile = data; REAL.needsProfile = false; clearPending();
   return true;
 }
+
 async function redeemInvite(token){
   const {data, error} = await REAL.sb.rpc('redeem_invite', {p_token: token});
   if(error){
@@ -495,6 +777,9 @@ function mapTrainee(profile, progRow, logs, nutritionRow, notes, checkins){
   const daysCount = progRow ? programme.days.length : (assess ? assess.days : 3);
   const t = {
     id: profile.id, name: profile.display_name, whatsapp: profile.whatsapp_e164 || '',
+    username: profile.username || '', mustChangePassword: !!profile.must_change_password,
+    accessDisabled: !!profile.access_disabled, claimedAt: profile.claimed_at || null,
+    lastLoginAt: profile.last_login_at || null,
     goal: (progRow && progRow.goal) || programme.goal || (assess && assess.goal) || 'لسه هيتحدد مع المدرب',
     level: (assess && assess.level) || 'هيتحدد مع المدرب',
     days: daysCount,
@@ -546,6 +831,21 @@ async function loadCoachData(){
     profiles = pr.data || []; programmes = pg.data || []; logs = lg.data || [];
     nutrition = nu.data || []; notes = nt.data || []; checkins = ck.data || [];
   }
+  REAL.devicesByTrainee = {}; REAL.pendingDevices = []; REAL.devicesError = '';
+  if(ids.length){
+    try{
+      const dev = await REAL.sb.from('account_devices').select('*')
+        .in('user_id', ids).order('created_at', {ascending:false});
+      if(dev.error) throw dev.error;
+      (dev.data || []).forEach(d => {
+        (REAL.devicesByTrainee[d.user_id] = REAL.devicesByTrainee[d.user_id] || []).push(d);
+        if(d.status === 'pending') REAL.pendingDevices.push(d);
+      });
+    }catch(err){
+      // Devices table/RLS not live yet must not blank the whole coach board.
+      REAL.devicesError = errAr(err);
+    }
+  }
   await loadCustomExercises();
   trainees = profiles.map(p => mapTrainee(p,
     programmes.find(x => x.trainee_id === p.id),
@@ -557,7 +857,9 @@ async function loadCoachData(){
   const today = new Date().toISOString().slice(0, 10);
   S.checkins = new Set(logs.filter(l => l.log_date === today).map(l => l.trainee_id)).size;
   S.coachProfile = {name: REAL.profile.display_name, contact: REAL.profile.whatsapp_e164 || '', whatsapp: REAL.profile.whatsapp_e164 || ''};
-  S.account = {role:'coach', name: REAL.profile.display_name, contact: REAL.profile.whatsapp_e164 || ''};
+  S.account = {role:'coach', profileRole: REAL.profile.role, isMaster: isMasterProfile(REAL.profile),
+    name: REAL.profile.display_name, contact: REAL.profile.whatsapp_e164 || ''};
+  if(isMasterProfile(REAL.profile)) await loadMasterCoaches();
   S.mode = 'coach'; if(S.screen === 'trainee' && !S.selTrainee) S.screen = 'dash';
   if(!S.selTrainee || !trainees.find(t => t.id === S.selTrainee)) S.selTrainee = trainees.length ? trainees[0].id : null;
   S.aiTrainee = S.selTrainee;
@@ -591,6 +893,54 @@ async function loadTraineeData(){
   S.account = {role:'trainee', traineeId: me, name: REAL.profile.display_name};
   S.mode = 'trainee'; S.screen = 'trainee'; S.selTrainee = me; S.trialTraineeId = me;
 }
+async function registerDeviceGate(){
+  // Returns 'approved' when account data may load; otherwise sets REAL.gate
+  // and returns the gate state. Fails closed: unknown/error never loads data.
+  // Coach pending/rejected/disabled and extra-device states come from the
+  // master-approval RPC gate; trainee states keep the coach-approval model.
+  try{
+    const {data, error} = await REAL.sb.rpc('register_current_device', {
+      p_device_id: REAL.deviceId, p_label: REAL.deviceLabel,
+      p_user_agent: String(navigator.userAgent || '').slice(0, 500)
+    });
+    if(error) throw error;
+    const row = Array.isArray(data) ? data[0] : data;
+    const status = row && (row.status || (row.device && row.device.status) ||
+      (typeof row === 'string' ? row : ''));
+    REAL.deviceStatus = status || null;
+    if(row && typeof row === 'object'){
+      if(row.coach_status !== undefined && REAL.profile) REAL.profile.coach_status = row.coach_status;
+      if(row.allowed_device_limit !== undefined && REAL.profile)
+        REAL.profile.allowed_device_limit = row.allowed_device_limit;
+      if(row.access_disabled !== undefined && REAL.profile)
+        REAL.profile.access_disabled = row.access_disabled;
+      if(row.must_change_password !== undefined && REAL.profile)
+        REAL.profile.must_change_password = row.must_change_password;
+    }
+    const rawGate = row && typeof row === 'object' ? (row.gate || status) : status;
+    const state = REAL.profile && REAL.profile.role === 'coach'
+      ? coachGateState(REAL.profile, rawGate)
+      : (rawGate === 'mustChange' ? 'mustChange'
+        : rawGate === 'disabled' ? 'disabled'
+        : deviceGateState(status));
+    if(state === 'approved'){
+      try{ await REAL.sb.rpc('touch_last_login', {p_device_id: REAL.deviceId}); }catch(e){}
+      REAL.gate = null; REAL.gateMsg = '';
+      return 'approved';
+    }
+    if(state === 'unknown'){
+      REAL.gate = 'deviceError';
+      REAL.gateMsg = 'السيرفر رجّع حالة جهاز مش مفهومة، فوقفنا تحميل بياناتك احتياطيًا.';
+      return REAL.gate;
+    }
+    REAL.gate = state; REAL.gateMsg = '';
+    return state;
+  }catch(err){
+    REAL.gate = 'deviceError';
+    REAL.gateMsg = errAr(err, REAL.profile && REAL.profile.role === 'coach' ? 'coach' : 'trainee');
+    return REAL.gate;
+  }
+}
 async function loadAccount(force){
   if(!REAL.user) return;
   if(!force && REAL.loadingFor === REAL.user.id) return;
@@ -600,51 +950,75 @@ async function loadAccount(force){
     if(error) throw error;
     REAL.profile = data || null;
     if(!REAL.profile){
-      const p = Object.assign({}, pendingInvite() || {}, pendingProfile() || {});
-      if(p && p.name && p.name.trim().length >= 2){
-        if(await saveProfile(p)) return loadAccount(true);
+      REAL.gate = null;
+      const internal = isInternalEmail(REAL.user.email);
+      const p = pendingProfile() || {};
+      if(!internal && p.role === 'coach' && p.name && p.name.trim().length >= 2){
+        if(await saveProfile(p)){ REAL.loadingFor = null; return loadAccount(true); }
       }
       REAL.needsProfile = true; S.account = null; render(); return;
     }
     REAL.needsProfile = false;
-    if(!REAL.inviteToken){
-      const saved = pendingInvite();
-      if(saved && saved.token){ REAL.inviteToken = saved.token; REAL.inviteFromStorage = true; }
-    }
-    syncAuthRole();
-    if(REAL.inviteToken){
-      if(REAL.profile.role === 'trainee') await redeemInvite(REAL.inviteToken);
-      else {
-        REAL.inviteConflict = true;
-        S.authError = errAr(new Error('TRAINEE_ONLY'));
-        savePendingInvite({token: REAL.inviteToken, role:'trainee'});
+    if(REAL.profile.role === 'trainee'){
+      S.account = null;
+      if(REAL.profile.access_disabled){
+        REAL.gate = 'disabled'; REAL.gateMsg = ''; render(); return;
       }
+      if(REAL.profile.must_change_password){
+        REAL.gate = 'mustChange'; render(); return;
+      }
+      const state = await registerDeviceGate();
+      if(state !== 'approved'){ render(); return; }
+      // Legacy invite link opened by an already-issued trainee account:
+      // redeeming only links this existing account, it creates nothing.
+      if(REAL.inviteToken) await redeemInvite(REAL.inviteToken);
+      await loadTraineeData();
+      render();
+      return;
     }
-    if(REAL.profile.role === 'coach') await loadCoachData(); else await loadTraineeData();
+    S.account = null;
+    const coachState = await registerDeviceGate();
+    if(coachState !== 'approved'){ render(); return; }
+    if(REAL.inviteToken){
+      REAL.inviteConflict = true;
+      savePendingInvite({token: REAL.inviteToken, role:'trainee'});
+    }
+    await loadCoachData();
     render();
   }catch(err){
-    S.authError = errAr(err);
-    if(!REAL.profile){ S.account = null; }
-    render(); toast(errAr(err));
+    S.authError = errAr(err, REAL.profile && REAL.profile.role === 'trainee' ? 'trainee' : 'coach');
+    if(REAL.profile && isCoachLikeProfile(REAL.profile) && !S.account) REAL.gate = REAL.gate || 'deviceError';
+    if(!REAL.profile || REAL.gate){ S.account = null; }
+    render(); toast(S.authError);
   }finally{ REAL.loadingFor = null; }
 }
+
 async function logout(){
   const keepInvite = isValidInviteToken(REAL.inviteToken) ? REAL.inviteToken : null;
   const prevRole = REAL.profile && REAL.profile.role;
   try{ if(REAL.sb) await REAL.sb.auth.signOut(); }catch(e){}
-  REAL.user = null; REAL.profile = null; REAL.coach = null; REAL.needsProfile = false; REAL.needsInvite = false; S.customExercises = []; S.customSetupNeeded = false; S.customLoadError = ''; REAL.customSignedUrls = {}; REAL.customDraft = null;
-  REAL.inviteConflict = false; REAL.passwordMsg = ''; REAL.passwordError = ''; REAL.authDraft = {};
-  S.account = null; trainees = []; S.screen = 'dash'; S.mode = keepInvite ? 'trainee' : 'coach'; S.railSection = null;
+  REAL.user = null; REAL.profile = null; REAL.coach = null; REAL.needsProfile = false; REAL.needsInvite = false;
+  REAL.gate = null; REAL.gateMsg = ''; REAL.deviceStatus = null; REAL.passwordChangedPendingComplete = false;
+  REAL.devicesByTrainee = {}; REAL.pendingDevices = []; REAL.devicesError = '';
+  REAL.credSuccess = null; REAL.credDraft = {}; REAL.credError = ''; REAL.adminError = '';
+  REAL.resetFor = null; REAL.resetDraft = {};
+  REAL.masterCoaches = []; REAL.masterError = ''; REAL.masterResetFor = null;
+  REAL.masterResetDraft = {}; REAL.masterLimitDraft = {}; REAL.masterCredSuccess = null;
+  S.customExercises = []; S.customSetupNeeded = false; S.customLoadError = ''; REAL.customSignedUrls = {}; REAL.customDraft = null;
+  REAL.inviteConflict = false; REAL.passwordMsg = ''; REAL.passwordError = '';
+  REAL.authDraft = {username: (REAL.authDraft && REAL.authDraft.username) || ''};
+  S.account = null; trainees = []; S.screen = 'dash'; S.mode = 'coach'; S.railSection = null;
   REAL.authRole = keepInvite ? 'trainee' : (prevRole === 'trainee' ? 'trainee' : 'coach');
   clearPending();
   if(keepInvite){
     REAL.inviteToken = keepInvite; REAL.authRole = 'trainee';
-    savePendingInvite({token: keepInvite, role:'trainee', name:'', whatsapp:'', email:''});
+    savePendingInvite({token: keepInvite, role:'trainee'});
     S.authError = '';
-    REAL.authMsg = 'سجلت خروج من حساب المدرب ✓ دلوقتي سجّل بإيميل المتدرب المختلف عن إيميل المدرب عشان الدعوة تتفعّل.';
+    REAL.authMsg = 'سجلت خروج من حساب المدرب ✓ المتدرب يدخل من «دخول المتدرب» باسم المستخدم وكلمة السر اللي المدرب عملهاله — لينك الدعوة القديم ما بيعملش حساب.';
   }
   render(); window.scrollTo({top:0});
 }
+
 switchAccount = function(){ logout(); };
 
 /* ---------- invite / publish / logs ---------- */
@@ -663,7 +1037,7 @@ createInvite = async function(){
   S.inviteCode = link; S.authCode = row.token;
   render();
   setTimeout(() => jumpTo(S.screen === 'assign' ? 'as-new' : 'dash-invite'), 70);
-  toast('اتعمل لينك دعوة خاص بـ ' + name + (waNum(phone) ? ' — دوس «ابعت الدعوة واتساب» توصله على رقمه' : ' — انسخ اللينك وابعهوله'));
+  toast('اتعمل لينك دعوة قديم خاص بـ ' + name + ' للنسخ بس — حساب المتدرب نفسه بيتعمل من «اعمل حساب متدرب» باسم مستخدم وكلمة سر مؤقتة');
 };
 inviteText = function(){
   const inv = S.pendingInvite;
@@ -695,7 +1069,7 @@ copyInviteText = function(){
     'النسخ ما اشتغلش — انسخ الكود أو اللينك من الكارت يدويًا');
 };
 tryInviteAsTrainee = function(){
-  toast('ابعت لينك الدعوة للمتدرب يفتحه من موبايله — هو هيسجل بإيميله ويتربط بيك، وانت هتشوفه هنا في متدربينك');
+  toast('حساب المتدرب بيتعمل من «اعمل حساب متدرب» باسم مستخدم وكلمة سر مؤقتة — ابعتهاله واتساب وهو يدخل بيهم');
   copyInviteLink();
 };
 const _confirmAssign = confirmAssign;
@@ -808,20 +1182,22 @@ assessAdd = function(){
     constraint: p.medNotes || (p.flags.length ? p.flags.join('، ') : 'عميل جديد — أول أسبوع تقييم'),
     ai: clone(a.t.ai)});
   try{ localStorage.setItem('gymk_pending_assessments', JSON.stringify(list)); }catch(e){}
+  REAL.credDraft = Object.assign({}, REAL.credDraft, {name});
   go('dash');
   setTimeout(() => {
     jumpTo('dash-invite');
-    const el = document.getElementById('inviteName');
-    if(el){ el.value = name; el.focus(); }
+    const el = document.getElementById('credUsername');
+    if(el) el.focus();
   }, 90);
-  toast('اتحفظ تقييم ' + name + ' على جهازك — اعمل له لينك دعوة دلوقتي، وأول ما يسجل ويرتبط بيك التقييم هيتطبق على ملفه');
+  toast('اتحفظ تقييم ' + name + ' على جهازك — اعمل له حساب متدرب دلوقتي باسم مستخدم وكلمة سر مؤقتة، والتقييم هيتطبق على ملفه');
 };
+
 const _vAI = vAI, _vTrainee = vTrainee;
 vAI = function(){
   if(!trainees.length)
     return '<h1>مساعد المدرب الذكي</h1><section class="card waitCard"><h2>لسه مفيش متدربين مرتبطين بيك</h2>' +
-      '<p class="sub">اعمل لينك دعوة لعميلك وابعهوله واتساب، وأول ما يسجل بإيميله ويرتبط بيك هيظهر هنا وتقدر تقيّمه وتقترح له خطته.</p>' +
-      '<div class="row" style="justify-content:center;margin-top:14px"><button class="btn pri" ' + A('go','dash') + '>اعمل دعوة من الرئيسية</button>' +
+      '<p class="sub">اعمل حساب لعميلك من الرئيسية باسم مستخدم وكلمة سر مؤقتة وابعتها له واتساب، وهيظهر هنا على طول وتقدر تقيّمه وتقترح له خطته.</p>' +
+      '<div class="row" style="justify-content:center;margin-top:14px"><button class="btn pri" ' + A('go','dash') + '>اعمل حساب متدرب من الرئيسية</button>' +
       '<button class="btn" ' + A('go','assess') + '>قيّم عميل جديد الأول</button></div></section>';
   if(!trainees.find(t => t.id === S.aiTrainee)) S.aiTrainee = trainees[0].id;
   return _vAI();
@@ -830,52 +1206,617 @@ vTrainee = function(){
   if(REAL.profile && REAL.profile.role === 'trainee' && REAL.needsInvite){
     return '<h1>حسابك يا ' + esc(REAL.profile.display_name.split(' ')[0]) + '</h1>' +
       '<section class="card waitCard"><span class="bigIco">' + railIcon('mail', 32) + '</span>' +
-      '<h2>حسابك موجود — الدعوة لسه مستنية التفعيل</h2>' +
-      '<p class="sub" style="max-width:540px;margin:0 auto">انت مسجل كمتدرب، بس لسه ما ارتبطتش بمدرب. افتح لينك الدعوة اللي مدربك بعتهولك واتساب وانت داخل بحسابك ده وهيتفعّل تلقائيًا، أو الصق لينك الدعوة أو الكود هنا ودوس تفعيل. أول ما الدعوة تتفعّل هترتبط بمدربك ويظهر برنامجك هنا أول ما يبعته.</p>' +
+      '<h2>حسابك موجود — لسه ما ارتبطتش بمدرب</h2>' +
+      '<p class="sub" style="max-width:540px;margin:0 auto">انت داخل باسم المستخدم وكلمة السر صح، بس حسابك لسه مش مربوط بمدرب، فبرنامجك لسه ما ظهرش. الربط بيتم من لوحة المدرب لما يعمل حسابك عنده — كلّم مدربك يكمل ربط حسابك، وبعدها دوس تحديث البيانات. لو معاك لينك دعوة قديم من مدربك، الصقه هنا وهيتربط حسابك الحالي بيه من غير ما يتعمل حساب جديد.</p>' +
       (S.authError ? '<div class="errBox" style="margin-top:12px">' + esc(S.authError) + '</div>' : '') +
       '<div class="row" style="margin-top:16px"><div class="field" style="flex:1;min-width:200px">' +
-      '<label class="f" for="realInviteCode2">رسالة الدعوة أو اللينك أو الكود</label>' +
+      '<label class="f" for="realInviteCode2">لينك الدعوة القديم أو الكود (اختياري)</label>' +
       '<input class="inp" id="realInviteCode2" placeholder="الصق رسالة الدعوة أو اللينك أو الكود gymk_…"></div>' +
-      '<button class="btn gold" style="margin-top:18px" ' + A('realRedeemManual') + '>فعّل الدعوة</button></div>' +
+      '<button class="btn gold" style="margin-top:18px" ' + A('realRedeemManual') + '>اربط حسابي بالدعوة</button></div>' +
       '<div class="row" style="justify-content:center;margin-top:14px">' +
+      '<button class="btn pri" ' + A('realRefresh') + '>تحديث البيانات</button>' +
       '<button class="btn" ' + A('go','lib') + '>اتفرج على مكتبة التمارين</button>' +
       '<button class="btn ghost" ' + A('realLogout') + '>تسجيل خروج</button></div></section>';
   }
+
   if(!trainees.length)
     return '<section class="card waitCard"><h2>لسه مفيش متدربين مرتبطين بيك</h2>' +
-      '<p class="sub">اعمل لينك دعوة من الرئيسية وابعهوله واتساب.</p>' +
-      '<button class="btn pri" style="margin-top:14px" ' + A('go','dash') + '>روح للرئيسية</button></section>';
+      '<p class="sub">اعمل حساب متدرب من الرئيسية باسم مستخدم وكلمة سر مؤقتة وابعتها له واتساب.</p>' +
+      '<button class="btn pri" style="margin-top:14px" ' + A('go','dash') + '>روح للرئيسية واعمل حساب متدرب</button></section>';
   return _vTrainee();
 };
 
 
+
+/* ---------- coach-issued trainee credentials + devices ---------- */
+function fmtDateTime(iso){
+  if(!iso) return '';
+  try{ return new Date(iso).toLocaleString('ar-EG', {day:'numeric', month:'long', hour:'numeric', minute:'2-digit'}); }
+  catch(e){ return String(iso); }
+}
+function copyText(text, doneMsg){
+  copyInvitePart(text, doneMsg, 'النسخ ما اشتغلش — انسخها يدويًا من الكارت');
+}
+function captureCredDraft(){
+  const map = {credName:'name', credWhats:'whatsapp', credUsername:'username', credTempPass:'tempPassword'};
+  const d = Object.assign({}, REAL.credDraft || {});
+  Object.keys(map).forEach(id => { const el = document.getElementById(id); if(el) d[map[id]] = el.value; });
+  REAL.credDraft = d;
+  return d;
+}
+function captureResetDraft(id){
+  const el = document.getElementById('resetPass-' + id);
+  if(el) REAL.resetDraft[id] = el.value;
+}
+function captureAllDrafts(){
+  captureCredDraft();
+  if(REAL.resetFor) captureResetDraft(REAL.resetFor);
+  if(REAL.masterResetFor){
+    const el = document.getElementById('masterResetPass-' + REAL.masterResetFor);
+    if(el) REAL.masterResetDraft[REAL.masterResetFor] = el.value;
+  }
+  (REAL.masterCoaches || []).forEach(c => {
+    const el = document.getElementById('masterLimit-' + c.id);
+    if(el) REAL.masterLimitDraft[c.id] = el.value;
+  });
+}
+async function invokeAdmin(body){
+  const {data, error} = await REAL.sb.functions.invoke('coach-trainee-admin',
+    {body, headers: {'x-device-id': REAL.deviceId}});
+  if(error){
+    let payload = null;
+    try{ if(error.context && error.context.clone) payload = await error.context.clone().json(); }catch(e){}
+    if(!payload){ try{ if(error.context && error.context.json) payload = await error.context.json(); }catch(e){} }
+    const err = (payload && (payload.error || payload)) || {};
+    throw {code: err.code || error.code || '', message: err.message || error.message || 'خدمة إدارة حسابات المتدربين ما ردتش — جرب تاني.'};
+  }
+  if(data && (data.error || data.ok === false)){
+    const err = data.error || data;
+    throw {code: err.code || '', message: err.message || 'العملية ما كملتش — جرب تاني.'};
+  }
+  return data || {};
+}
+async function adminAction(key, fn, successMsg, after){
+  captureAllDrafts();
+  REAL.adminBusy = key; REAL.adminError = ''; REAL.credError = ''; render();
+  try{
+    const data = await fn();
+    REAL.adminBusy = '';
+    if(successMsg) toast(successMsg);
+    await loadAccount(true);
+    if(after) after(data);
+    return data;
+  }catch(err){
+    REAL.adminBusy = '';
+    REAL.adminError = errAr(err);
+    REAL.credError = REAL.adminError;
+    render(); toast(REAL.adminError);
+    return null;
+  }
+}
+async function createTraineeAccount(){
+  const d = captureCredDraft();
+  const name = String(d.name || '').trim();
+  const whats = String(d.whatsapp || '').trim();
+  const username = normalizeUsername(d.username);
+  const temp = String(d.tempPassword || '');
+  if(name.length < 2){ REAL.credError = 'اكتب اسم المتدرب الأول.'; render(); return; }
+  if(whats && !waE164(whats)){ REAL.credError = 'رقم واتساب المتدرب مش مظبوط — اكتبه بصيغة 0100… أو سيبه فاضي.'; render(); return; }
+  const uErr = usernameError(username);
+  if(uErr){ REAL.credError = uErr; render(); return; }
+  const pErr = validateNewPassword(temp, null);
+  if(pErr){ REAL.credError = 'كلمة السر المؤقتة: ' + pErr + ' أو دوس «ولّد كلمة سر قوية».'; render(); return; }
+  await adminAction('create', async () => {
+    const data = await invokeAdmin({action:'create_trainee', name, whatsapp: waE164(whats), username, temp_password: temp});
+    const traineeId = data.trainee_id || data.id || (data.profile && data.profile.id) ||
+      (data.trainee && data.trainee.id) || null;
+    // Temp password lives only in this in-memory panel until dismissed.
+    REAL.credSuccess = {kind:'create', name, username, tempPassword: temp, whatsapp: whats, traineeId};
+    REAL.credDraft = {};
+    return data;
+  }, 'اتعمل حساب ' + name + ' ✓ ابعت له اسم المستخدم وكلمة السر المؤقتة من الكارت اللي تحت',
+  () => setTimeout(() => jumpTo(S.screen === 'assign' ? 'as-new' : 'dash-invite'), 80));
+}
+async function resetTraineePassword(id){
+  captureResetDraft(id);
+  const t = trainees.find(x => x.id === id);
+  if(!t) return;
+  const temp = String(REAL.resetDraft[id] || '');
+  const pErr = validateNewPassword(temp, null);
+  if(pErr){ REAL.adminError = 'كلمة السر المؤقتة الجديدة: ' + pErr + ' أو دوس «ولّد كلمة سر قوية».'; render(); return; }
+  if(!confirm('تعمل كلمة سر مؤقتة جديدة لـ ' + t.name + '؟ كلمة السر الحالية هتقف، وأول دخول بالجديدة هيطلب منه يغيّرها.')) return;
+  await adminAction('reset-' + id, async () => {
+    const data = await invokeAdmin({action:'reset_trainee_password', trainee_id: id, temp_password: temp});
+    REAL.credSuccess = {kind:'reset', name: t.name, username: t.username || '', tempPassword: temp,
+      whatsapp: t.whatsapp || '', traineeId: id};
+    REAL.resetFor = null; delete REAL.resetDraft[id];
+    return data;
+  }, 'اتعملت كلمة سر مؤقتة جديدة لـ ' + t.name + ' ✓ ابعتها له من كارت النسخ',
+  () => setTimeout(() => jumpTo(S.screen === 'tdetail' ? 'td-account' : 'dash-invite'), 80));
+}
+async function setTraineeAccess(id, disabled){
+  const t = trainees.find(x => x.id === id);
+  if(!t) return;
+  if(disabled && !confirm('توقف دخول ' + t.name + '؟ مش هيقدر يدخل حسابه ولا يشوف برنامجه لحد ما تفعّله تاني. بياناته وتسجيلاته هتفضل محفوظة.')) return;
+  await adminAction('access-' + id,
+    () => invokeAdmin({action:'set_trainee_access', trainee_id: id, disabled: !!disabled}),
+    disabled ? 'اتوقف دخول ' + t.name + ' — تقدر تفعّله تاني من كارت حسابه'
+             : 'اتفعّل دخول ' + t.name + ' ✓ يقدر يدخل باسم المستخدم وكلمة السر');
+}
+async function deviceAction(action, rowId, traineeId){
+  const t = trainees.find(x => x.id === traineeId);
+  const who = t ? t.name : 'المتدرب';
+  if(action === 'reject_device' && !confirm('ترفض جهاز ' + who + ' ده؟ مش هيقدر يدخل منه، ولو ده موبايله فعلًا هيحتاج يوافق عليه من جديد.')) return;
+  if(action === 'revoke_device' && !confirm('تلغي موافقة جهاز ' + who + ' ده؟ هيتوقف دخوله من الجهاز ده لحد ما توافق عليه تاني.')) return;
+  const msgs = {approve_device:'اتوافق على جهاز ' + who + ' ✓ يقدر يدخل ويشوف برنامجه',
+    reject_device:'اترفض جهاز ' + who, revoke_device:'اتلغت موافقة جهاز ' + who};
+  await adminAction(action + '-' + rowId,
+    () => invokeAdmin({action, device_row_id: rowId}), msgs[action]);
+}
+function credSuccessHtml(){
+  const c = REAL.credSuccess;
+  if(!c) return '';
+  const msg = credMessage({name: c.name, username: c.username, tempPassword: c.tempPassword,
+    link: appBase(), reset: c.kind === 'reset'});
+  return '<div class="okBox credSuccess" style="margin-bottom:14px">' +
+    '<h3 style="margin:0 0 6px">' + (c.kind === 'reset' ? 'كلمة سر مؤقتة جديدة لـ ' : 'اتعمل حساب ') + esc(c.name) + ' ✓</h3>' +
+    '<p class="small" style="color:#d1fae5;margin:0 0 10px">ابعت البيانات دي للمتدرب دلوقتي — كلمة السر المؤقتة ظاهرة هنا بس ومش بتتخزن على الجهاز، وهتختفي لما تدوس «خلاص، بعتها». أول دخول هيغيّرها، ولو دخل من موبايل جديد هتوصلك طلب موافقة على الجهاز.</p>' +
+    (c.username
+      ? '<span class="small" style="display:block">اسم المستخدم لوحده:</span>' +
+        '<div class="row" style="margin:4px 0 10px"><span class="tag c inviteCodeBig" dir="ltr">' + esc(c.username) + '</span>' +
+        '<button class="btn sm" ' + A('realCopyCred','username') + '>انسخ اسم المستخدم</button></div>'
+      : '<div class="noteBox" style="margin-bottom:10px">الحساب ده قديم ومن غير اسم مستخدم — أكد للمتدرب هيدخل بإيه بالظبط قبل ما تبعت كلمة السر.</div>') +
+    '<span class="small" style="display:block">كلمة السر المؤقتة لوحدها:</span>' +
+    '<div class="row" style="margin:4px 0 10px"><span class="tag c inviteCodeBig" dir="ltr">' + esc(c.tempPassword) + '</span>' +
+    '<button class="btn sm" ' + A('realCopyCred','temp') + '>انسخ كلمة السر المؤقتة</button></div>' +
+    '<div class="row">' +
+    (waNum(c.whatsapp) ? waBtn(c.whatsapp, msg, 'ابعت البيانات واتساب لـ ' + esc(c.name.split(' ')[0]), 'sm')
+      : '<span class="small">مفيش رقم واتساب متسجل له — انسخ الرسالة وابعتها له بنفسك.</span>') +
+    '<button class="btn sm" ' + A('realCopyCred','message') + '>انسخ رسالة الواتساب كاملة</button>' +
+    '<button class="btn sm ghost" ' + A('realDismissCred') + '>خلاص، بعتها — اخفي كلمة السر</button>' +
+    '</div></div>';
+}
+function legacyInviteHtml(){
+  const inv = S.pendingInvite;
+  if(!inv) return '';
+  return '<details class="legacyInvite" style="margin-top:14px"><summary>لينك دعوة قديم محفوظ لـ ' + esc(inv.name) + ' (للنسخ بس)</summary>' +
+    '<p class="small" style="margin:8px 0">الحالة: ' + esc(inv.status) + '. اللينك القديم ما بيعملش حساب جديد؛ الحساب بيتعمل من فوق باسم مستخدم وكلمة سر مؤقتة. الكود واللينك هنا للنسخ لو احتجتهم لحساب موجود أصلًا.</p>' +
+    '<span class="small" style="display:block">لينك الدعوة القديم:</span><span class="tag c inviteCodeBig" dir="ltr">' + esc(inv.link || S.inviteCode) + '</span>' +
+    '<span class="small" style="display:block;margin-top:8px">كود الدعوة:</span><span class="tag c inviteCodeBig" dir="ltr">' + esc(inv.code) + '</span>' +
+    '<div class="row" style="margin-top:11px">' +
+    '<button class="btn sm" ' + A('copyInviteCode') + '>انسخ الكود</button>' +
+    '<button class="btn sm" ' + A('copyInviteLink') + '>انسخ اللينك</button>' +
+    '<button class="btn sm" ' + A('copyInviteText') + '>انسخ رسالة الدعوة</button></div></details>';
+}
+function createTraineeHtml(){
+  const d = REAL.credDraft || {};
+  const busy = REAL.adminBusy === 'create';
+  return credSuccessHtml() +
+    (REAL.credError ? '<div class="errBox">' + esc(REAL.credError) + '</div>' : '') +
+    '<h3 style="font-size:17px">اعمل حساب متدرب</h3>' +
+    '<p class="sub" style="margin-bottom:11px">انت اللي بتعمل حساب عميلك: اكتب اسمه ورقم واتسابه واسم مستخدم وكلمة سر مؤقتة، وابعتها له واتساب. هو يدخل من «دخول المتدرب» باسم المستخدم وكلمة السر المؤقتة، وأول مرة يغيّرها، وجهازه الجديد بيحتاج موافقتك قبل ما برنامجه يظهر.</p>' +
+    '<div class="row">' +
+    '<div class="field" style="flex:2;min-width:160px"><label class="f" for="credName">اسم المتدرب</label>' +
+    '<input class="inp" id="credName" placeholder="مثال: محمد علي" value="' + esc(d.name || '') + '" autocomplete="off"></div>' +
+    '<div class="field" style="min-width:140px"><label class="f" for="credWhats">رقم واتساب المتدرب</label>' +
+    '<input class="inp" id="credWhats" type="tel" placeholder="0100…" value="' + esc(d.whatsapp || '') + '" autocomplete="off"></div></div>' +
+    '<div class="row" style="margin-top:8px">' +
+    '<div class="field" style="min-width:160px"><label class="f" for="credUsername">اسم المستخدم (للدخول)</label>' +
+    '<input class="inp" id="credUsername" type="text" dir="ltr" style="text-align:left" placeholder="mohamed.ali" value="' +
+    esc(d.username || '') + '" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">' +
+    '<span class="small">3 لـ 32 حرف: حروف إنجليزي صغيرة وأرقام و . أو _ أو - بس.</span></div>' +
+    '<div class="field" style="min-width:180px"><label class="f" for="credTempPass">كلمة السر المؤقتة</label>' +
+    '<div class="passWrap"><input class="inp" id="credTempPass" type="password" dir="ltr" placeholder="••••••••" value="' +
+    esc(d.tempPassword || '') + '" autocomplete="new-password">' +
+    '<button type="button" class="btn sm ghost passToggle" aria-label="إظهار أو إخفاء كلمة السر المؤقتة" ' + A('realTogglePassword','credTempPass') + '>إظهار</button></div>' +
+    '<span class="small">المتدرب هيغيّرها أول دخول. مش بتتخزن على جهازك.</span></div></div>' +
+    '<div class="row" style="margin-top:12px">' +
+    '<button class="btn pri" style="padding:13px 22px" ' + (busy ? 'disabled ' : '') + A('realCreateTrainee') + '>' +
+    (busy ? 'جاري إنشاء الحساب…' : 'اعمل حساب المتدرب') + '</button>' +
+    '<button class="btn gold" ' + A('realGenTemp') + '>ولّد كلمة سر قوية</button></div>' +
+    legacyInviteHtml();
+}
+inviteHtml = function(){ return createTraineeHtml(); };
+inviteText = function(){
+  const inv = S.pendingInvite;
+  if(!inv) return S.inviteCode;
+  const coach = String(inv.coachName || '').replace(/^كابتن\s+/, '');
+  return 'أهلًا ' + inv.name + '، أنا كابتن ' + coach + '.\n' +
+    'حسابك على GYMK Coach بيتعمل من عندي باسم مستخدم وكلمة سر مؤقتة، وهبعتها لك هنا.\n' +
+    'لينك التطبيق:\n' + (inv.link || appBase()) + '\n' +
+    'ادخل من «دخول المتدرب» باسم المستخدم وكلمة السر المؤقتة، وأول مرة هتغيّر كلمة السر.';
+};
+const DEVICE_STATUS_AR = {approved:'معتمد ✓', pending:'مستني موافقتك', rejected:'اترفض', revoked:'اتلغت موافقته'};
+function deviceRowHtml(d, t){
+  const busy = !!REAL.adminBusy;
+  const tagCls = d.status === 'approved' ? 'g' : d.status === 'pending' ? 'y' : 'r';
+  const when = d.status === 'pending'
+    ? 'طلب الدخول: ' + fmtDateTime(d.created_at)
+    : (d.last_seen_at ? 'آخر ظهور: ' + fmtDateTime(d.last_seen_at)
+      : d.approved_at ? 'اتعتمد: ' + fmtDateTime(d.approved_at) : 'اتسجل: ' + fmtDateTime(d.created_at));
+  let acts = '';
+  if(d.status === 'pending')
+    acts = '<button class="btn sm pri" ' + (busy ? 'disabled ' : '') + A('realDeviceAction','approve_device',d.id,t.id) + '>وافق على الجهاز</button>' +
+      '<button class="btn sm danger" ' + (busy ? 'disabled ' : '') + A('realDeviceAction','reject_device',d.id,t.id) + '>ارفض</button>';
+  else if(d.status === 'approved')
+    acts = '<button class="btn sm danger" ' + (busy ? 'disabled ' : '') + A('realDeviceAction','revoke_device',d.id,t.id) + '>الغي موافقة الجهاز</button>';
+  else
+    acts = '<button class="btn sm" ' + (busy ? 'disabled ' : '') + A('realDeviceAction','approve_device',d.id,t.id) + '>وافق على الجهاز تاني</button>';
+  return '<div class="deviceRow"><div style="flex:1;min-width:150px">' +
+    '<b>' + esc(d.label || 'جهاز من غير اسم') + '</b> <span class="tag ' + tagCls + '">' + (DEVICE_STATUS_AR[d.status] || esc(d.status)) + '</span>' +
+    '<span class="small" style="display:block">' + esc(when) +
+    (d.device_id ? ' • <span dir="ltr">…' + esc(String(d.device_id).slice(-6)) + '</span>' : '') + '</span></div>' +
+    '<div class="row">' + acts + '</div></div>';
+}
+function traineeAccountHtml(t, anchor){
+  const devices = REAL.devicesByTrainee[t.id] || [];
+  const claimed = !!(t.claimedAt || t.lastLoginAt);
+  const busy = !!REAL.adminBusy;
+  let h = '<div class="credStatus"' + (anchor ? ' id="td-account"' : '') + '>' +
+    '<div class="row" style="margin:10px 0 4px">' +
+    (t.username
+      ? '<span class="tag c">اسم المستخدم: <span dir="ltr">' + esc(t.username) + '</span></span>'
+      : '<span class="tag y">حساب قديم — من غير اسم مستخدم</span>') +
+    '<span class="tag ' + (claimed ? 'g' : 'y') + '">' + (claimed ? 'فعّل حسابه ودخل ✓' : 'لسه ما دخلش أول مرة') + '</span>' +
+    '<span class="tag ' + (t.accessDisabled ? 'r' : 'g') + '">' + (t.accessDisabled ? 'الدخول موقوف' : 'الدخول مفعّل') + '</span>' +
+    (t.mustChangePassword ? '<span class="tag y">لسه ما غيّرش كلمة السر المؤقتة</span>' : '') +
+    '</div>' +
+    '<div class="kv"><span>آخر دخول</span><b>' + (t.lastLoginAt ? esc(fmtDateTime(t.lastLoginAt)) : 'لسه ما سجلش دخول') + '</b></div>' +
+    '<div class="kv"><span>أجهزة المتدرب</span><b>' +
+    (devices.length ? devices.filter(x => x.status === 'approved').length + ' معتمد من ' + devices.length
+                    : 'لسه مفيش جهاز مسجل') + '</b></div>';
+  if(REAL.devicesError)
+    h += '<div class="noteBox" style="margin-top:8px">ما قدرناش نحمل أجهزة المتدربين دلوقتي: ' + esc(REAL.devicesError) + '</div>';
+  else if(devices.length)
+    h += '<div class="deviceList">' + devices.map(d => deviceRowHtml(d, t)).join('') + '</div>';
+  else
+    h += '<p class="small" style="margin-top:6px">أول ما يدخل من موبايله هيظهر هنا طلب موافقة على جهازه.</p>';
+  h += '<div class="row" style="margin-top:10px">' +
+    '<button class="btn sm gold" ' + (busy ? 'disabled ' : '') + A('realResetToggle', t.id) + '>' +
+    (REAL.resetFor === t.id ? 'اقفل إعادة كلمة السر' : 'اعمل كلمة سر مؤقتة جديدة') + '</button>' +
+    (t.accessDisabled
+      ? '<button class="btn sm pri" ' + (busy ? 'disabled ' : '') + A('realSetAccess', t.id, false) + '>فعّل دخوله تاني</button>'
+      : '<button class="btn sm danger" ' + (busy ? 'disabled ' : '') + A('realSetAccess', t.id, true) + '>اوقف دخوله</button>') +
+    '</div>';
+  if(REAL.resetFor === t.id){
+    h += '<div class="resetBox"><label class="f" for="resetPass-' + t.id + '">كلمة السر المؤقتة الجديدة لـ ' + esc(t.name) + '</label>' +
+      '<div class="passWrap"><input class="inp" id="resetPass-' + t.id + '" type="password" dir="ltr" placeholder="••••••••" value="' +
+      esc(REAL.resetDraft[t.id] || '') + '" autocomplete="new-password">' +
+      '<button type="button" class="btn sm ghost passToggle" aria-label="إظهار أو إخفاء كلمة السر المؤقتة" ' + A('realTogglePassword','resetPass-' + t.id) + '>إظهار</button></div>' +
+      '<p class="small" style="margin:6px 0">كلمة السر الحالية هتقف، وأول دخول بالجديدة هيطلب منه يغيّرها. كلمة السر المؤقتة مش بتتخزن على جهازك.</p>' +
+      '<div class="row"><button class="btn sm gold" ' + A('realGenResetTemp', t.id) + '>ولّد كلمة سر قوية</button>' +
+      '<button class="btn sm pri" ' + (busy ? 'disabled ' : '') + A('realResetPassword', t.id) + '>اعتمد كلمة السر المؤقتة الجديدة</button></div></div>';
+  }
+  return h + '</div>';
+}
+function pendingDevicesHtml(){
+  if(!REAL.pendingDevices.length) return '';
+  return '<section class="card" style="margin-bottom:12px;border-color:rgba(251,191,36,.55)">' +
+    '<h2>طلبات موافقة على أجهزة (' + REAL.pendingDevices.length + ')</h2>' +
+    '<p class="sub" style="margin-bottom:10px">متدربين دخلوا من أجهزة جديدة ومستنيين موافقتك قبل ما برنامجهم يظهر. وافق بس على الجهاز اللي متأكد إنه بتاع المتدرب نفسه.</p>' +
+    REAL.pendingDevices.map(d => {
+      const t = trainees.find(x => x.id === d.user_id) || {id: d.user_id, name: 'متدرب'};
+      return '<div class="deviceRow"><div style="flex:1;min-width:150px"><b>' + esc(t.name) + '</b>' +
+        (t.username ? ' <span class="small" dir="ltr">' + esc(t.username) + '</span>' : '') +
+        '<span class="small" style="display:block">' + esc(d.label || 'جهاز من غير اسم') +
+        ' • طلب الدخول: ' + esc(fmtDateTime(d.created_at)) + '</span></div>' +
+        '<div class="row"><button class="btn sm pri" ' + (REAL.adminBusy ? 'disabled ' : '') +
+        A('realDeviceAction','approve_device',d.id,t.id) + '>وافق على الجهاز</button>' +
+        '<button class="btn sm danger" ' + (REAL.adminBusy ? 'disabled ' : '') +
+        A('realDeviceAction','reject_device',d.id,t.id) + '>ارفض</button></div></div>';
+    }).join('') + '</section>';
+}
+tCard = function(t){
+  return '<article class="card tCard"><div class="row"><div class="avatar">' + initials(t.name) + '</div>' +
+    '<div style="flex:1;min-width:140px"><h3 style="margin:0">' + esc(t.name) + '</h3><span class="small">' +
+    esc(t.goal) + ' • ' + esc(t.level) + ' • ' + t.days + ' أيام/أسبوع</span></div>' +
+    (t.programSent === false ? '<span class="tag y">مستني البرنامج</span>' : adhTag(t.adherence)) + '</div>' +
+    '<div style="margin:12px 0 4px" class="row"><span class="small" style="font-weight:800">الالتزام ' + t.adherence + '٪</span><span class="spacer"></span><span class="small">آخر تمرين: ' + esc(t.last) + '</span></div>' +
+    '<div class="bar"><i style="width:' + t.adherence + '%"></i></div>' +
+    '<div class="kv" style="margin-top:8px"><span>البرنامج الحالي</span><b>' +
+    (t.programSent === false ? 'لسه ما اتعملش — مستني جدولك' : esc(t.program.name)) + '</b></div>' +
+    '<div class="kv"><span>ملحوظة الحالة</span><b>' + esc(t.constraint) + '</b></div>' +
+    traineeAccountHtml(t) +
+    '<div class="row" style="margin-top:12px"><button class="btn pri sm" ' + A('openTDetail', t.id) + '>متابعة وتفاصيل</button>' +
+    '<button class="btn sm" ' + A('previewAs', t.id) + '>شوف شاشته</button>' +
+    '<button class="btn sm" ' + A('buildFor', t.id) + '>' + (t.programSent === false ? 'اعمل له جدول بنفسك' : 'عدّل برنامجه') + '</button></div></article>';
+};
+
+
+/* ---------- master: coach approvals + coach devices ---------- */
+async function loadMasterCoaches(){
+  REAL.masterError = '';
+  try{
+    const data = await invokeAdmin({action:'list_coaches'});
+    REAL.masterCoaches = Array.isArray(data.coaches) ? data.coaches : [];
+  }catch(err){
+    REAL.masterCoaches = [];
+    REAL.masterError = errAr(err, 'coach');
+  }
+}
+const COACH_STATUS_AR = {pending:'مستني موافقتك', approved:'معتمد ✓', rejected:'اترفض', disabled:'موقوف'};
+function coachStatusTag(c){
+  if(c.role === 'master') return '<span class="tag c">ماستر — انت</span>';
+  const cls = c.coach_status === 'approved' ? 'g' : c.coach_status === 'pending' ? 'y' : 'r';
+  return '<span class="tag ' + cls + '">' + (COACH_STATUS_AR[c.coach_status] || esc(c.coach_status || 'غير معروف')) + '</span>';
+}
+function masterDeviceHtml(c, d){
+  const busy = !!REAL.adminBusy;
+  const tagCls = d.status === 'approved' ? 'g' : d.status === 'pending' ? 'y' : 'r';
+  let acts = '';
+  if(c.role !== 'master'){
+    if(d.status === 'pending')
+      acts = '<button class="btn sm pri" ' + (busy ? 'disabled ' : '') +
+          A('realMasterCoachDevice','approve_coach_device',d.id,'replacement') + '>وافق كبديل للجهاز القديم</button>' +
+        '<button class="btn sm gold" ' + (busy ? 'disabled ' : '') +
+          A('realMasterCoachDevice','approve_coach_device',d.id,'extra') + '>وافق كجهاز إضافي</button>' +
+        '<button class="btn sm danger" ' + (busy ? 'disabled ' : '') +
+          A('realMasterCoachDevice','reject_coach_device',d.id,'') + '>ارفض الجهاز</button>';
+    else if(d.status === 'approved')
+      acts = '<button class="btn sm danger" ' + (busy ? 'disabled ' : '') +
+        A('realMasterCoachDevice','revoke_coach_device',d.id,'') + '>الغي موافقة الجهاز</button>';
+    else
+      acts = '<button class="btn sm" ' + (busy ? 'disabled ' : '') +
+        A('realMasterCoachDevice','approve_coach_device',d.id,'replacement') + '>وافق عليه كبديل</button>' +
+        '<button class="btn sm gold" ' + (busy ? 'disabled ' : '') +
+        A('realMasterCoachDevice','approve_coach_device',d.id,'extra') + '>وافق كإضافي</button>';
+  }
+  return '<div class="deviceRow"><div style="flex:1;min-width:160px">' +
+    '<b>' + esc(d.label || 'جهاز من غير اسم') + '</b> <span class="tag ' + tagCls + '">' +
+    (DEVICE_STATUS_AR[d.status] || esc(d.status)) + '</span>' +
+    '<span class="small" style="display:block">طلب/تسجيل: ' + esc(fmtDateTime(d.created_at)) +
+    (d.last_seen_at ? ' • آخر ظهور: ' + esc(fmtDateTime(d.last_seen_at)) : '') +
+    (d.device_id ? ' • <span dir="ltr">…' + esc(String(d.device_id).slice(-6)) + '</span>' : '') +
+    '</span></div><div class="row">' + acts + '</div></div>';
+}
+function masterCredSuccessHtml(){
+  const c = REAL.masterCredSuccess;
+  if(!c) return '';
+  const msg = 'أهلًا كابتن ' + c.name + '، دي كلمة سر مؤقتة جديدة لحساب المدرب على GYMK Coach:\n' +
+    appBase() + '\nكلمة السر المؤقتة:\n' + c.tempPassword +
+    '\nادخل بإيميلك وكلمة السر المؤقتة، وأول دخول هتغيّرها. حسابك وجهازك المعتمد زي ما هما.';
+  return '<div class="okBox credSuccess" style="margin-bottom:14px">' +
+    '<h3 style="margin:0 0 6px">كلمة سر مؤقتة جديدة للمدرب ' + esc(c.name) + ' ✓</h3>' +
+    '<p class="small" style="color:#d1fae5;margin:0 0 10px">ابعتها للمدرب دلوقتي — ظاهرة هنا بس ومش بتتخزن على جهازك، وأول دخول بيها هيطلب منه يغيّرها.</p>' +
+    '<span class="small" style="display:block">كلمة السر المؤقتة لوحدها:</span>' +
+    '<div class="row" style="margin:4px 0 10px"><span class="tag c inviteCodeBig" dir="ltr">' + esc(c.tempPassword) + '</span>' +
+    '<button class="btn sm" ' + A('realMasterCopyCred','temp') + '>انسخ كلمة السر</button></div>' +
+    '<div class="row">' +
+    (waNum(c.whatsapp) ? waBtn(c.whatsapp, msg, 'ابعتها واتساب للمدرب', 'sm')
+      : '<span class="small">مفيش رقم واتساب متسجل له — انسخ الرسالة وابعتها بنفسك.</span>') +
+    '<button class="btn sm" ' + A('realMasterCopyCred','message') + '>انسخ رسالة الواتساب</button>' +
+    '<button class="btn sm ghost" ' + A('realMasterDismissCred') + '>خلاص، بعتها — اخفي كلمة السر</button>' +
+    '</div></div>';
+}
+function masterCoachCardHtml(c){
+  const busy = !!REAL.adminBusy;
+  const devices = c.devices || [];
+  const approvedCount = devices.filter(d => d.status === 'approved').length;
+  const limitVal = REAL.masterLimitDraft[c.id] != null
+    ? REAL.masterLimitDraft[c.id] : (c.allowed_device_limit || 1);
+  let h = '<article class="card" style="margin-bottom:12px"><div class="row">' +
+    '<div class="avatar">' + initials(c.display_name) + '</div>' +
+    '<div style="flex:1;min-width:160px"><h3 style="margin:0">' + esc(c.display_name) + '</h3>' +
+    '<span class="small">' + (c.email ? '<span dir="ltr">' + esc(c.email) + '</span>' : 'الإيميل مش ظاهر') +
+    (c.whatsapp_e164 ? ' • واتساب: <span dir="ltr">' + esc(c.whatsapp_e164) + '</span>' : ' • مفيش واتساب') +
+    '</span></div>' + coachStatusTag(c) +
+    (c.possible_duplicate_whatsapp ? '<span class="tag r">رقم واتساب مكرر — راجع الحسابين</span>' : '') +
+    (c.must_change_password ? '<span class="tag y">لسه ما غيّرش كلمة السر المؤقتة</span>' : '') +
+    '</div>' +
+    '<div class="kv" style="margin-top:10px"><span>طلب الحساب</span><b>' + esc(fmtDateTime(c.created_at)) + '</b></div>' +
+    '<div class="kv"><span>فعّل/دخل أول مرة</span><b>' + (c.claimed_at ? esc(fmtDateTime(c.claimed_at)) : 'لسه') + '</b></div>' +
+    '<div class="kv"><span>آخر دخول</span><b>' + (c.last_login_at ? esc(fmtDateTime(c.last_login_at)) : 'لسه ما سجلش دخول') + '</b></div>' +
+    '<div class="kv"><span>عدد المتدربين</span><b>' + esc(c.trainee_count || 0) + '</b></div>' +
+    '<div class="kv"><span>الأجهزة المعتمدة</span><b>' + approvedCount + ' من حد ' + esc(c.allowed_device_limit || 1) + '</b></div>';
+  if(devices.length)
+    h += '<div class="deviceList">' + devices.map(d => masterDeviceHtml(c, d)).join('') + '</div>';
+  else
+    h += '<p class="small" style="margin-top:8px">لسه مفيش جهاز مسجل — أول ما يدخل هيظهر جهازه هنا لموافقتك.</p>';
+  if(c.role !== 'master'){
+    h += '<div class="row" style="margin-top:12px">';
+    if(c.coach_status === 'pending' || c.coach_status === 'rejected')
+      h += '<button class="btn pri sm" ' + (busy ? 'disabled ' : '') +
+        A('realMasterApproveCoach', c.id) + '>وافق على الحساب والجهاز الأول</button>';
+    if(c.coach_status === 'pending')
+      h += '<button class="btn danger sm" ' + (busy ? 'disabled ' : '') +
+        A('realMasterRejectCoach', c.id) + '>ارفض طلب الحساب</button>';
+    if(c.coach_status === 'approved')
+      h += '<button class="btn danger sm" ' + (busy ? 'disabled ' : '') +
+        A('realMasterSetCoachAccess', c.id, true) + '>اوقف حساب المدرب</button>';
+    if(c.coach_status === 'disabled')
+      h += '<button class="btn pri sm" ' + (busy ? 'disabled ' : '') +
+        A('realMasterSetCoachAccess', c.id, false) + '>فعّل حساب المدرب تاني</button>';
+    if(waNum(c.whatsapp_e164))
+      h += waBtn(c.whatsapp_e164, 'أهلًا كابتن ' + c.display_name + '، بخصوص حساب المدرب بتاعك على GYMK Coach:', 'كلمه واتساب', 'sm');
+    h += '<button class="btn gold sm" ' + (busy ? 'disabled ' : '') +
+      A('realMasterResetToggle', c.id) + '>' +
+      (REAL.masterResetFor === c.id ? 'اقفل إعادة كلمة السر' : 'اعمل كلمة سر مؤقتة للمدرب') + '</button></div>';
+    h += '<div class="row" style="margin-top:10px;align-items:end">' +
+      '<div class="field" style="min-width:170px"><label class="f" for="masterLimit-' + c.id + '">حد الأجهزة المعتمدة</label>' +
+      '<input class="inp" id="masterLimit-' + c.id + '" type="number" min="1" max="10" step="1" value="' + esc(limitVal) + '"></div>' +
+      '<button class="btn sm" ' + (busy ? 'disabled ' : '') +
+      A('realMasterSetLimit', c.id) + '>احفظ حد الأجهزة</button>' +
+      '<span class="small">الافتراضي جهاز واحد. تزويده استثناء بموافقتك انت بس.</span></div>';
+    if(REAL.masterResetFor === c.id){
+      h += '<div class="resetBox"><label class="f" for="masterResetPass-' + c.id + '">كلمة السر المؤقتة الجديدة للمدرب ' + esc(c.display_name) + '</label>' +
+        '<div class="passWrap"><input class="inp" id="masterResetPass-' + c.id + '" type="password" dir="ltr" placeholder="••••••••" value="' +
+        esc(REAL.masterResetDraft[c.id] || '') + '" autocomplete="new-password">' +
+        '<button type="button" class="btn sm ghost passToggle" aria-label="إظهار أو إخفاء كلمة السر المؤقتة" ' +
+        A('realTogglePassword','masterResetPass-' + c.id) + '>إظهار</button></div>' +
+        '<p class="small" style="margin:6px 0">كلمة السر الحالية هتقف وجلساته هتتلغي، وأول دخول بالمؤقتة هيطلب منه يغيّرها. الجهاز المعتمد يفضل زي ما هو.</p>' +
+        '<div class="row"><button class="btn sm gold" ' + A('realMasterGenResetTemp', c.id) + '>ولّد كلمة سر قوية</button>' +
+        '<button class="btn sm pri" ' + (busy ? 'disabled ' : '') +
+        A('realMasterResetPassword', c.id) + '>اعتمد كلمة السر المؤقتة</button></div></div>';
+    }
+  }
+  return h + '</article>';
+}
+function masterCoachesHtml(){
+  const coaches = REAL.masterCoaches || [];
+  const counts = masterPendingCounts(coaches);
+  const pending = coaches.filter(c => c.role === 'coach' && c.coach_status === 'pending');
+  const pendingDeviceCoaches = coaches.filter(c => c.role === 'coach' &&
+    (c.devices || []).some(d => d.status === 'pending'));
+  return '<section class="card hero" style="margin-bottom:12px"><h1>إدارة المدربين</h1>' +
+    '<p class="sub" style="max-width:720px;margin:0 auto">انت الماستر: كل مدرب له حساب واحد وجهاز واحد افتراضيًا. حساب المدرب الجديد وجهازه الأول ما يشتغلوش غير بموافقتك، وأي لاب أو موبايل إضافي لازم يرجع لك — توافق عليه كبديل للجهاز القديم أو كجهاز إضافي بحد أجهزة تختاره.</p>' +
+    '<div class="row" style="justify-content:center;margin-top:14px">' +
+    '<span class="tag y">طلبات حسابات: ' + counts.pendingCoaches + '</span>' +
+    '<span class="tag y">طلبات أجهزة مدربين: ' + counts.pendingDevices + '</span>' +
+    '<span class="tag c">مدربين: ' + counts.coaches + '</span>' +
+    '<button class="btn sm" ' + A('realRefresh') + '>تحديث القائمة</button></div></section>' +
+    masterCredSuccessHtml() +
+    (REAL.masterError ? '<div class="errBox">' + esc(REAL.masterError) + '</div>' : '') +
+    (REAL.adminError ? '<div class="errBox">' + esc(REAL.adminError) + '</div>' : '') +
+    secHead(1, 'طلبات حسابات المدربين', 'وافق على الحساب والجهاز الأول مع بعض، أو ارفض الطلب. المدرب ما يقدرش يوافق على نفسه.', 'master-pending') +
+    (pending.length ? pending.map(masterCoachCardHtml).join('')
+      : '<section class="card"><p class="sub" style="margin:0">مفيش طلبات حسابات مدربين مستنية دلوقتي.</p></section>') +
+    secHead(2, 'طلبات أجهزة المدربين', 'جهاز جديد من مدرب معتمد: وافق كبديل فيتلغي القديم، أو كإضافي فيزيد حد أجهزته بموافقتك.', 'master-devices') +
+    (pendingDeviceCoaches.length ? pendingDeviceCoaches.map(masterCoachCardHtml).join('')
+      : '<section class="card"><p class="sub" style="margin:0">مفيش طلبات أجهزة مدربين مستنية دلوقتي.</p></section>') +
+    secHead(3, 'كل المدربين', 'الحالة والإيميل والواتساب وآخر دخول وعدد المتدربين والأجهزة وحد الأجهزة.', 'master-coaches') +
+    (coaches.length ? coaches.map(masterCoachCardHtml).join('')
+      : '<section class="card"><p class="sub" style="margin:0">لسه مفيش مدربين ظاهرين — حدّث القائمة بعد ما مدرب يعمل طلب حساب.</p></section>');
+}
+async function masterAction(key, body, successMsg, after){
+  await adminAction(key, async () => {
+    const data = await invokeAdmin(body);
+    if(after) after(data);
+    return data;
+  }, successMsg, () => { S.screen = 'master'; render(); });
+}
+async function approveCoachAccount(id){
+  const c = (REAL.masterCoaches || []).find(x => x.id === id);
+  if(!confirm('توافق على حساب المدرب ' + (c ? c.display_name : '') + ' وجهازه الأول؟ بعدها يقدر يدخل لوحته من الجهاز ده ويعمل حسابات متدربين.')) return;
+  await masterAction('master-approve-' + id,
+    {action:'approve_coach', coach_id:id, approve_first_device:true},
+    'اتوافق على حساب المدرب وجهازه الأول ✓');
+}
+async function rejectCoachAccount(id){
+  const c = (REAL.masterCoaches || []).find(x => x.id === id);
+  if(!confirm('ترفض طلب حساب المدرب ' + (c ? c.display_name : '') + '؟ مش هيقدر يدخل لوحة المدرب.')) return;
+  await masterAction('master-reject-' + id,
+    {action:'reject_coach', coach_id:id}, 'اترفض طلب حساب المدرب');
+}
+async function setCoachAccessMaster(id, disabled){
+  const c = (REAL.masterCoaches || []).find(x => x.id === id);
+  if(disabled && !confirm('توقف حساب المدرب ' + (c ? c.display_name : '') + '؟ جلساته هتقف ومش هيقدر يدخل لوحته لحد ما تفعّله تاني. بياناته ومتدربينه محفوظة.')) return;
+  await masterAction('master-access-' + id,
+    {action:'set_coach_access', coach_id:id, disabled:!!disabled},
+    disabled ? 'اتوقف حساب المدرب' : 'اتفعّل حساب المدرب تاني ✓');
+}
+async function masterCoachDeviceAction(action, rowId, mode){
+  let confirmMsg = '';
+  if(action === 'approve_coach_device' && mode === 'replacement')
+    confirmMsg = 'توافق على الجهاز ده كبديل؟ الجهاز المعتمد القديم هيتلغي وحد الأجهزة هيرجع جهاز واحد.';
+  else if(action === 'approve_coach_device' && mode === 'extra')
+    confirmMsg = 'توافق على الجهاز ده كجهاز إضافي؟ حد أجهزة المدرب هيزيد بموافقتك.';
+  else if(action === 'reject_coach_device')
+    confirmMsg = 'ترفض طلب جهاز المدرب ده؟ مش هيقدر يدخل منه.';
+  else if(action === 'revoke_coach_device')
+    confirmMsg = 'تلغي موافقة جهاز المدرب ده؟ هيتوقف دخوله منه لحد ما توافق عليه تاني.';
+  if(confirmMsg && !confirm(confirmMsg)) return;
+  const msgs = {
+    approve_coach_device: mode === 'extra'
+      ? 'اتوافق على الجهاز الإضافي وزاد حد أجهزة المدرب ✓'
+      : 'اتوافق على الجهاز البديل واتلغى الجهاز القديم ✓',
+    reject_coach_device: 'اترفض جهاز المدرب',
+    revoke_coach_device: 'اتلغت موافقة جهاز المدرب'
+  };
+  await masterAction(action + '-' + rowId,
+    {action, device_row_id: rowId, mode: mode || undefined}, msgs[action]);
+}
+async function setCoachDeviceLimit(id){
+  captureAllDrafts();
+  const limit = Number(REAL.masterLimitDraft[id]);
+  if(!Number.isInteger(limit) || limit < 1 || limit > 10){
+    REAL.adminError = 'حد الأجهزة لازم يبقى رقم من 1 لـ 10.'; render(); return;
+  }
+  if(limit > 1 && !confirm('تخلي حد أجهزة المدرب ده ' + limit + '؟ ده استثناء بموافقتك انت بس.')) return;
+  await masterAction('master-limit-' + id,
+    {action:'set_device_limit', coach_id:id, allowed_device_limit:limit},
+    'اتحفظ حد أجهزة المدرب: ' + limit + ' ✓');
+}
+async function resetCoachPasswordMaster(id){
+  captureAllDrafts();
+  const c = (REAL.masterCoaches || []).find(x => x.id === id);
+  if(!c) return;
+  const temp = String(REAL.masterResetDraft[id] || '');
+  const pErr = validateNewPassword(temp, null);
+  if(pErr){ REAL.adminError = 'كلمة السر المؤقتة: ' + pErr + ' أو دوس «ولّد كلمة سر قوية».'; render(); return; }
+  if(!confirm('تعمل كلمة سر مؤقتة جديدة للمدرب ' + c.display_name + '؟ كلمة السر الحالية وجلساته هيقفوا، وأول دخول بالجديدة هيطلب منه يغيّرها.')) return;
+  await masterAction('master-reset-' + id,
+    {action:'reset_coach_password', coach_id:id, temp_password:temp},
+    'اتعملت كلمة سر مؤقتة جديدة للمدرب ✓ ابعتها له من كارت النسخ',
+    () => {
+      REAL.masterCredSuccess = {name:c.display_name, tempPassword:temp, whatsapp:c.whatsapp_e164 || ''};
+      REAL.masterResetFor = null; delete REAL.masterResetDraft[id];
+    });
+}
+
 /* ---------- account settings: set/change password ---------- */
 function accountSettingsHtml(){
   if(!REAL.profile || !REAL.user) return '';
-  return secHead(9, 'إعدادات حسابك', 'اعمل كلمة سر عشان تدخل بعد كده بالإيميل وكلمة السر على طول، من غير ما تستنى لينك دخول في الإيميل.', 'account-settings') +
-    '<section class="card accountSettings">' +
-    '<h2>كلمة سر الدخول</h2>' +
-    '<p class="sub">حسابك: <b>' + esc(REAL.profile.display_name) + '</b> (' + (REAL.profile.role === 'coach' ? 'مدرب' : 'متدرب') + ')' +
-    (REAL.user.email ? ' • <span dir="ltr">' + esc(REAL.user.email) + '</span>' : '') + '</p>' +
-    '<p class="small" style="margin:8px 0">لو دخلت قبل كده بلينك الإيميل، اعمل كلمة سر هنا مرة واحدة. كلمة السر بتتحفظ عند Supabase بشكل آمن ومش بتظهر في التطبيق ولا بتتخزن على الجهاز.</p>' +
-    (REAL.passwordError ? '<div class="errBox">' + esc(REAL.passwordError) + '</div>' : '') +
+  const isCoach = isCoachLikeProfile(REAL.profile);
+  let h = secHead(9, 'إعدادات حسابك',
+      isCoach ? 'اعمل أو غيّر كلمة سر دخولك بالإيميل، من غير ما تستنى لينك دخول كل مرة.'
+              : 'غيّر كلمة سر حسابك، وحدّث رقم الواتساب اللي مدربك يكلمك عليه.',
+      'account-settings') +
+    '<section class="card accountSettings"><h2>' + (isCoach ? 'كلمة سر دخول المدرب' : 'حسابك وكلمة السر') + '</h2>' +
+    '<p class="sub">حسابك: <b>' + esc(REAL.profile.display_name) + '</b> (' + roleLabelAr(REAL.profile.role) + ')' +
+    (isCoach && REAL.user.email && !isInternalEmail(REAL.user.email)
+      ? ' • <span dir="ltr">' + esc(REAL.user.email) + '</span>' : '') +
+    (!isCoach && REAL.profile.username
+      ? ' • اسم المستخدم: <span dir="ltr">' + esc(REAL.profile.username) + '</span>' : '') +
+    (!isCoach && !REAL.profile.username ? ' • حساب قديم من غير اسم مستخدم' : '') + '</p>';
+  if(!isCoach){
+    h += '<div class="kv" style="margin-top:8px"><span>جهازك الحالي</span><b>' + esc(REAL.deviceLabel) +
+      (REAL.deviceStatus === 'approved' ? ' — معتمد ✓' : '') + '</b></div>' +
+      '<div class="kv"><span>آخر دخول</span><b>' +
+      (REAL.profile.last_login_at ? esc(fmtDateTime(REAL.profile.last_login_at)) : 'ده أول دخول') + '</b></div>' +
+      '<div class="row" style="margin-top:12px"><div class="field" style="flex:1;min-width:200px">' +
+      '<label class="f" for="traineeWaInp">رقم الواتساب للتواصل مع مدربك</label>' +
+      '<input class="inp" id="traineeWaInp" type="tel" placeholder="0100…" value="' +
+      esc(REAL.profile.whatsapp_e164 || '') + '" autocomplete="off"></div>' +
+      '<button class="btn wa" style="margin-top:18px" ' + A('saveTraineeWa', REAL.profile.id) + '>احفظ رقم الواتساب</button></div>' +
+      '<p class="small" style="margin:8px 0">رقم الواتساب للتواصل بس ومش هو وسيلة الدخول — دخولك دايمًا باسم المستخدم وكلمة السر.</p>';
+  }else{
+    h += '<p class="small" style="margin:8px 0">لو دخلت قبل كده بلينك الإيميل، اعمل كلمة سر هنا مرة واحدة. كلمة السر بتتحفظ عند Supabase بشكل آمن ومش بتظهر في التطبيق ولا بتتخزن على الجهاز.</p>';
+  }
+  h += (REAL.passwordError ? '<div class="errBox">' + esc(REAL.passwordError) + '</div>' : '') +
     (REAL.passwordMsg ? '<div class="okBox" style="margin-bottom:12px">' + esc(REAL.passwordMsg) + '</div>' : '') +
-    '<div class="row">' + passwordField('setPassword', 'كلمة سر جديدة', 'new-password', 1) +
+    '<div class="row">' + passwordField('setPassword', isCoach ? 'كلمة سر جديدة للمدرب' : 'كلمة سر جديدة', 'new-password', 1, true) +
     passwordField('setPassword2', 'أكد كلمة السر', 'new-password', 1) + '</div>' +
     '<p class="small" style="margin:0 0 10px">8 حروف على الأقل وفيها حروف وأرقام، وما تستخدمهاش في حسابات تانية.</p>' +
     '<div class="row"><button class="btn pri" ' + (REAL.busy ? 'disabled ' : '') + A('realSetPassword') + '>احفظ كلمة السر</button>' +
-    '<button class="btn ghost" ' + A('realLogout') + '>تسجيل خروج</button></div>' +
-    '</section>';
+    '<button class="btn ghost" ' + A('realLogout') + '>تسجيل خروج</button></div></section>';
+  return h;
 }
 const _vDashReal = vDash;
 vDash = function(){
-  return _vDashReal() + (REAL.profile && REAL.profile.role === 'coach' ? accountSettingsHtml() : '');
+  if(!(REAL.profile && isCoachLikeProfile(REAL.profile))) return _vDashReal();
+  return pendingDevicesHtml() +
+    (REAL.adminError ? '<div class="errBox">' + esc(REAL.adminError) + '</div>' : '') +
+    _vDashReal() + accountSettingsHtml();
 };
 const _vTraineeSettings = vTrainee;
 vTrainee = function(){
   const html = _vTraineeSettings();
   return html + (REAL.profile && REAL.profile.role === 'trainee' ? accountSettingsHtml() : '');
 };
+const _vTDetailReal = vTDetail;
+vTDetail = function(){
+  const html = _vTDetailReal();
+  if(!(REAL.profile && isCoachLikeProfile(REAL.profile))) return html;
+  const t = trainees.find(x => x.id === S.detailTrainee) || trainees[0];
+  if(!t) return html;
+  return html + secHead(8, 'حساب المتدرب وجهازه',
+      'اسم المستخدم وحالة الدخول والأجهزة المعتمدة، وإعادة كلمة السر المؤقتة أو إيقاف الدخول.',
+      'td-account-head') +
+    '<section class="card">' + credSuccessHtml() +
+    (REAL.adminError ? '<div class="errBox">' + esc(REAL.adminError) + '</div>' : '') +
+    traineeAccountHtml(t, true) + '</section>';
+};
+
 
 /* ---------- custom coach exercises (private) ---------- */
 const CUSTOM_BUCKET = 'exercise-videos';
@@ -953,7 +1894,7 @@ async function loadCustomExercises(){
     const {data, error} = await REAL.sb.from('custom_exercises').select('*').order('created_at', {ascending:false});
     if(error) throw error;
     let shares = [];
-    if(REAL.profile.role === 'coach'){
+    if(isCoachLikeProfile(REAL.profile)){
       const sh = await REAL.sb.from('custom_exercise_shares').select('*').eq('coach_id', REAL.profile.id);
       if(sh.error) throw sh.error;
       shares = sh.data || [];
@@ -978,7 +1919,7 @@ function customField(id, label, inner, hint){
     (hint ? '<span class="small">' + hint + '</span>' : '') + '</div>';
 }
 function openCustomExerciseForm(editId, returnTo){
-  if(!REAL.profile || REAL.profile.role !== 'coach'){ toast('التمارين الخاصة بيعملها حساب المدرب بس'); return; }
+  if(!REAL.profile || !isCoachLikeProfile(REAL.profile)){ toast('التمارين الخاصة بيعملها حساب المدرب المعتمد بس'); return; }
   const e = editId ? exById(editId) : null;
   if(editId && (!e || !e.custom || !e.mine)){ toast('التمرين الخاص ده مش بتاعك أو مش موجود'); return; }
   REAL.customDraft = {editId: e ? e.customId : null, returnTo: returnTo || 'lib',
@@ -1091,7 +2032,7 @@ async function removeCustomObjects(paths){
 async function saveCustomExercise(){
   const d = REAL.customDraft;
   if(!d || d.busy) return;
-  if(!REAL.profile || REAL.profile.role !== 'coach'){ toast('التمارين الخاصة بيعملها حساب المدرب بس'); return; }
+  if(!REAL.profile || !isCoachLikeProfile(REAL.profile)){ toast('التمارين الخاصة بيعملها حساب المدرب المعتمد بس'); return; }
   const name = fieldVal('ceName'), muscle = fieldVal('ceMuscle'), instructions = fieldVal('ceInstructions');
   if(name.length < 2){ toast('اكتب اسم التمرين الأول'); document.getElementById('ceName').focus(); return; }
   if(!muscle){ toast('اختار العضلة'); return; }
@@ -1128,16 +2069,25 @@ async function saveCustomExercise(){
       visibility: 'private'
     };
     stage = 'save';
-    let saved;
+    // No .select() returning on insert/update: the SELECT policy is checked
+    // against the returned row in the same statement, which is exactly what
+    // failed live (42501) when the policy re-queried the table. Write first,
+    // then fetch the committed row by id in a separate request.
     if(d.editId){
-      const {data, error} = await REAL.sb.from('custom_exercises').update(row)
-        .eq('id', exerciseId).eq('coach_id', REAL.profile.id).select('*').single();
-      if(error) throw error; saved = data;
+      const {error} = await REAL.sb.from('custom_exercises').update(row)
+        .eq('id', exerciseId).eq('coach_id', REAL.profile.id);
+      if(error) throw error;
     }else{
-      const {data, error} = await REAL.sb.from('custom_exercises').insert(row).select('*').single();
-      if(error) throw error; saved = data;
+      const {error} = await REAL.sb.from('custom_exercises').insert(row);
+      if(error) throw error;
     }
     metadataSaved = true;
+    let saved = row;
+    try{
+      const fetched = await REAL.sb.from('custom_exercises').select('*')
+        .eq('id', exerciseId).eq('coach_id', REAL.profile.id).maybeSingle();
+      if(!fetched.error && fetched.data) saved = fetched.data;
+    }catch(fetchErr){ /* metadata already saved; keep row, reload below */ }
     stage = 'share';
     const selected = [...document.querySelectorAll('.ceShare:checked')].map(x => x.value);
     const del = await REAL.sb.from('custom_exercise_shares').delete()
@@ -1156,7 +2106,11 @@ async function saveCustomExercise(){
     if(existing && d.removeThumb && existing.thumbnailPath) oldPaths.push(existing.thumbnailPath);
     await removeCustomObjects(oldPaths);
     await loadCustomExercises();
-    const savedExercise = exById('custom:' + saved.id);
+    let savedExercise = exById('custom:' + saved.id);
+    if(!savedExercise){
+      savedExercise = mapCustomExercise(saved, selected.map(tid => ({exercise_id: exerciseId, trainee_id: tid})));
+      S.customExercises = [savedExercise].concat((S.customExercises || []).filter(x => x.id !== savedExercise.id));
+    }
     const returnTo = d.returnTo;
     REAL.customDraft = null;
     toast('اتحفظ «' + name + '» كتمرين خاص بيك ✓ مش ظاهر لأي مدرب تاني');
@@ -1198,7 +2152,7 @@ async function signedCustomUrl(path){
   if(!path) return null;
   const cached = REAL.customSignedUrls[path];
   if(cached && cached.expiresAt > Date.now() + 60000) return cached.url;
-  const {data, error} = await REAL.sb.storage.from(CUSTOM_BUCKET).createSignedUrl(path, 3600);
+  const {data, error} = await REAL.sb.storage.from(CUSTOM_BUCKET).createSignedUrl(path, 600);
   if(error) throw error;
   REAL.customSignedUrls[path] = {url: data.signedUrl, expiresAt: Date.now() + 3600000};
   return data.signedUrl;
@@ -1246,7 +2200,85 @@ Object.assign(ACTIONS, {
   },
   saveCustomExercise: () => saveCustomExercise(),
   deleteCustomExercise: (el, id) => deleteCustomExercise(id),
-  realRole: (el, role) => { if(REAL.inviteToken){ REAL.authRole = 'trainee'; toast('لينك الدعوة بيفتح حساب متدرب بس'); return; } REAL.authRole = role; S.authError = ''; render(); },
+  realRole: (el, role) => { captureAuthDraft(); REAL.authRole = role === 'trainee' ? 'trainee' : 'coach'; S.authError = ''; render(); },
+  realTraineeLogin: () => signInTrainee(),
+  realForcePassword: () => submitForcedPassword(),
+  realGateRefresh: () => loadAccount(true),
+  realStrength: (el, id) => {
+    const box = document.getElementById(id + 'Strength');
+    if(box) box.innerHTML = strengthHtml(el.value);
+  },
+  realCreateTrainee: () => createTraineeAccount(),
+  realGenTemp: () => {
+    captureCredDraft();
+    REAL.credDraft.tempPassword = generateTempPassword();
+    REAL.credError = ''; render();
+    const el = document.getElementById('credTempPass');
+    if(el){ el.type = 'text'; el.focus(); }
+    toast('اتولدت كلمة سر مؤقتة قوية ✓ راجعها وبعدين دوس «اعمل حساب المتدرب»');
+  },
+  realGenResetTemp: (el, id) => {
+    captureAllDrafts();
+    REAL.resetDraft[id] = generateTempPassword();
+    REAL.adminError = ''; render();
+    const inp = document.getElementById('resetPass-' + id);
+    if(inp){ inp.type = 'text'; inp.focus(); }
+    toast('اتولدت كلمة سر مؤقتة قوية ✓ راجعها وبعدين اعتمدها');
+  },
+  realResetToggle: (el, id) => {
+    captureAllDrafts();
+    REAL.resetFor = REAL.resetFor === id ? null : id;
+    REAL.adminError = ''; render();
+    if(REAL.resetFor === id){
+      const inp = document.getElementById('resetPass-' + id);
+      if(inp) inp.focus();
+    }
+  },
+  realResetPassword: (el, id) => resetTraineePassword(id),
+  realSetAccess: (el, id, disabled) => setTraineeAccess(id, disabled),
+  realDeviceAction: (el, action, rowId, traineeId) => deviceAction(action, rowId, traineeId),
+  realCopyCred: (el, part) => {
+    const c = REAL.credSuccess;
+    if(!c) return;
+    if(part === 'username') copyText(c.username, 'اتنسخ اسم المستخدم ✓');
+    else if(part === 'temp') copyText(c.tempPassword, 'اتنسخت كلمة السر المؤقتة ✓ ابعتها للمتدرب في رسالة لوحدها');
+    else copyText(credMessage({name: c.name, username: c.username, tempPassword: c.tempPassword,
+      link: appBase(), reset: c.kind === 'reset'}), 'اتنسخت رسالة الواتساب كاملة ✓ الصقها وابعتها للمتدرب');
+  },
+  realDismissCred: () => { REAL.credSuccess = null; render(); toast('اتخفت كلمة السر المؤقتة من الشاشة ✓'); },
+  realMasterApproveCoach: (el, id) => approveCoachAccount(id),
+  realMasterRejectCoach: (el, id) => rejectCoachAccount(id),
+  realMasterSetCoachAccess: (el, id, disabled) => setCoachAccessMaster(id, disabled),
+  realMasterCoachDevice: (el, action, rowId, mode) => masterCoachDeviceAction(action, rowId, mode),
+  realMasterSetLimit: (el, id) => setCoachDeviceLimit(id),
+  realMasterResetToggle: (el, id) => {
+    captureAllDrafts();
+    REAL.masterResetFor = REAL.masterResetFor === id ? null : id;
+    REAL.adminError = ''; render();
+    if(REAL.masterResetFor === id){
+      const inp = document.getElementById('masterResetPass-' + id);
+      if(inp) inp.focus();
+    }
+  },
+  realMasterGenResetTemp: (el, id) => {
+    captureAllDrafts();
+    REAL.masterResetDraft[id] = generateTempPassword();
+    REAL.adminError = ''; render();
+    const inp = document.getElementById('masterResetPass-' + id);
+    if(inp){ inp.type = 'text'; inp.focus(); }
+    toast('اتولدت كلمة سر مؤقتة قوية للمدرب ✓ راجعها وبعدين اعتمدها');
+  },
+  realMasterResetPassword: (el, id) => resetCoachPasswordMaster(id),
+  realMasterCopyCred: (el, part) => {
+    const c = REAL.masterCredSuccess;
+    if(!c) return;
+    if(part === 'temp') copyText(c.tempPassword, 'اتنسخت كلمة السر المؤقتة للمدرب ✓');
+    else copyText('أهلًا كابتن ' + c.name + '، دي كلمة سر مؤقتة جديدة لحساب المدرب على GYMK Coach:\n' +
+      appBase() + '\nكلمة السر المؤقتة:\n' + c.tempPassword +
+      '\nادخل بإيميلك وكلمة السر المؤقتة، وأول دخول هتغيّرها.',
+      'اتنسخت رسالة الواتساب للمدرب ✓');
+  },
+  realMasterDismissCred: () => { REAL.masterCredSuccess = null; render(); toast('اتخفت كلمة السر المؤقتة من الشاشة ✓'); },
   realLogoutInvite: () => logout(),
   realCopyInviteLink: () => {
     if(!REAL.inviteToken) return;
@@ -1280,10 +2312,10 @@ Object.assign(ACTIONS, {
     REAL.inviteToken = code; savePendingInvite({token: code, role:'trainee'});
     if(await redeemInvite(code)) loadAccount(true); else render();
   },
-  coachQuick: () => { if(REAL.inviteToken){ REAL.authRole = 'trainee'; toast('لينك الدعوة بيفتح حساب متدرب بس — الغي الدعوة الأول لو عايز تدخل كمدرب'); render(); return; } REAL.authRole = 'coach'; render(); },
-  coachReturn: () => { if(REAL.inviteToken){ REAL.authRole = 'trainee'; toast('لينك الدعوة بيفتح حساب متدرب بس — الغي الدعوة الأول لو عايز تدخل كمدرب'); render(); return; } REAL.authRole = 'coach'; render(); },
-  traineeQuick: () => { REAL.authRole = 'trainee'; render(); },
-  traineeReturn: () => { REAL.authRole = 'trainee'; render(); },
+  coachQuick: () => { captureAuthDraft(); REAL.authRole = 'coach'; render(); },
+  coachReturn: () => { captureAuthDraft(); REAL.authRole = 'coach'; render(); },
+  traineeQuick: () => { captureAuthDraft(); REAL.authRole = 'trainee'; render(); },
+  traineeReturn: () => { captureAuthDraft(); REAL.authRole = 'trainee'; render(); },
   switchAccount: () => logout(),
   saveCoachWa: async () => {
     const v = fieldVal('coachWaInp');
@@ -1307,7 +2339,7 @@ Object.assign(ACTIONS, {
       render(); toast('اتحفظ رقم الواتساب بتاعك ✓ مدربك يقدر يكلمك عليه من حسابه');
       return;
     }
-    toast('رقم واتساب المتدرب بيضيفه هو بنفسه في ملفه — انت تقدر تبعتله على الرقم اللي حطه في الدعوة');
+    toast('رقم واتساب المتدرب بيضيفه هو بنفسه في إعدادات حسابه — انت تقدر تبعتله على الرقم المسجل في كارت حسابه');
   }
 });
 document.addEventListener('keydown', function(e){
@@ -1318,26 +2350,47 @@ document.addEventListener('keydown', function(e){
     if(REAL.authMode === 'signup') signUpPassword(); else signInPassword();
   }
   if(e.target && (e.target.id === 'setPassword' || e.target.id === 'setPassword2')){ e.preventDefault(); setAccountPassword(); }
+  if(e.target && (e.target.id === 'traineeUsername' || e.target.id === 'traineePassword')){ e.preventDefault(); signInTrainee(); }
+  if(e.target && (e.target.id === 'forcePassword' || e.target.id === 'forcePassword2')){ e.preventDefault(); submitForcedPassword(); }
+  if(e.target && ['credName','credWhats','credUsername','credTempPass'].includes(e.target.id)){ e.preventDefault(); createTraineeAccount(); }
+  if(e.target && e.target.id && e.target.id.indexOf('resetPass-') === 0){ e.preventDefault(); resetTraineePassword(e.target.id.slice('resetPass-'.length)); }
   if(e.target && e.target.id === 'realInviteCode2'){ e.preventDefault(); ACTIONS.realRedeemManual(); }
 });
+
+/* ---------- master screen routing ---------- */
+const _renderReal = render;
+render = function(){
+  if(S.account && S.account.isMaster && S.screen === 'master'){
+    renderRail();
+    const app = document.getElementById('app');
+    app.innerHTML = pilotBanner() + masterCoachesHtml();
+    return;
+  }
+  _renderReal();
+};
 
 /* ---------- init ---------- */
 trainees = [];
 S.account = null; S.selTrainee = null; S.aiTrainee = null;
 S.coachProfile = {name:'', contact:'', whatsapp:''};
 window.__GYMK_REAL_READY__ = true;
+window.GYMK_CRED = {normalizeUsername, usernameError, internalEmail, isInternalEmail,
+  generateTempPassword, passwordStrength, deviceGateState, coachGateState,
+  isMasterProfile, isCoachLikeProfile, roleLabelAr, masterPendingCounts,
+  credMessage, errAr, deviceId: REAL.deviceId, deviceLabel: REAL.deviceLabel};
 if(!REAL.configured || !window.supabase){
   if(REAL.configured && !window.supabase)
     S.authError = 'مكتبة الاتصال بقاعدة البيانات ما حمّلتش — اتأكد من النت وحدّث الصفحة.';
   render();
 } else {
   REAL.sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY, {
-    auth: {persistSession: true, autoRefreshToken: true, detectSessionInUrl: true}
+    auth: {persistSession: true, autoRefreshToken: true, detectSessionInUrl: true},
+    global: {headers: {'x-device-id': REAL.deviceId}}
   });
   REAL.sb.auth.onAuthStateChange(function(event, session){
     REAL.user = session ? session.user : null;
     if(REAL.user) setTimeout(() => loadAccount(false), 0);
-    else if(event === 'SIGNED_OUT'){ REAL.profile = null; S.account = null; trainees = []; render(); }
+    else if(event === 'SIGNED_OUT'){ REAL.profile = null; REAL.gate = null; REAL.credSuccess = null; S.account = null; trainees = []; render(); }
   });
   REAL.sb.auth.getSession().then(function(res){
     REAL.user = res.data && res.data.session ? res.data.session.user : null;

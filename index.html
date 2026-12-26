@@ -334,6 +334,23 @@ input,select,textarea{max-width:100%;min-width:0}
 .passToggle{position:absolute;left:6px;top:50%;transform:translateY(-50%);min-height:36px;padding:6px 11px}
 .accountSettings .row>.field{flex:1 1 220px}
 @media(max-width:600px){.authModes{gap:6px}.authModes .btn{font-size:12.5px;padding:9px 5px}.accountSettings .row>.field{flex:1 1 100%}.accountSettings .row>.btn{flex:1 1 100%}}
+/* coach-issued trainee credentials + device binding */
+.authTabs{grid-template-columns:1fr 1fr}
+@media(max-width:560px){.authTabs{grid-template-columns:1fr}}
+.strength{margin-top:6px}
+.strengthBar{height:8px;border-radius:99px;background:rgba(255,255,255,.12);overflow:hidden;margin-bottom:4px}
+.strengthBar i{display:block;height:100%;border-radius:99px;transition:width .25s}
+.strengthBar i.weak{background:linear-gradient(90deg,#fb7185,#f43f5e)}
+.strengthBar i.mid{background:linear-gradient(90deg,#fbbf24,#f59e0b)}
+.strengthBar i.strong{background:linear-gradient(90deg,#34d399,#059669)}
+.credStatus{border-top:1px dashed rgba(196,181,253,.25);margin-top:10px;padding-top:2px;min-width:0}
+.deviceList{display:grid;gap:8px;margin-top:10px}
+.deviceRow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;border:1px solid var(--line);border-radius:14px;padding:10px 12px;background:rgba(255,255,255,.04);min-width:0}
+.deviceRow>*{min-width:0}
+.resetBox{border:1px solid rgba(251,191,36,.45);border-radius:14px;padding:12px;margin-top:10px;background:rgba(251,191,36,.07)}
+.credSuccess .inviteCodeBig{flex:1 1 180px}
+.legacyInvite summary{cursor:pointer;font-weight:800;color:var(--mut);padding:8px 0}
+@media(max-width:600px){.deviceRow .row{flex:1 1 100%}.deviceRow .row>.btn{flex:1 1 130px}}
 </style>
 </head>
 <body>
@@ -694,10 +711,12 @@ const RAIL_ICONS={
  x:'<path d="M6 6l12 12M18 6 6 18"/>'};
 function railIcon(name,size){return '<svg width="'+(size||23)+'" height="'+(size||23)+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+RAIL_ICONS[name]+'</svg>'}
 function railSections(){return S.mode==='coach'
- ?[{key:'dash',icon:'home',label:'الرئيسية'},{key:'assess',icon:'assess',label:'عميل جديد'},
+ ?[{key:'dash',icon:'home',label:'الرئيسية'}]
+   .concat(S.account&&S.account.isMaster?[{key:'master',icon:'coach',label:'إدارة المدربين'}]:[])
+   .concat([{key:'assess',icon:'assess',label:'عميل جديد'},
    {key:'trainees',icon:'users',label:'المتدربين'},{key:'lib',icon:'lib',label:'المكتبة'},
    {key:'builder',icon:'builder',label:'المنشئ'},{key:'ai',icon:'ai',label:'المساعد الذكي'},
-   {key:'assign',icon:'assign',label:'الإرسال'}]
+   {key:'assign',icon:'assign',label:'الإرسال'}])
  :[{key:'trainee',icon:'flame',label:'تمرين النهارده'},{key:'lib',icon:'lib',label:'المكتبة'}]}
 function railActive(key){if(key==='trainees')return S.screen==='tdetail';return S.screen===key}
 function ch(label,hint,act,pri,muscle){return {label:label,hint:hint,act:act,pri:!!pri,muscle:muscle||null}}
@@ -707,7 +726,12 @@ function railPanel(key){
   ch('افتح الرئيسية','',A('railGo','dash',''),1),
   ch('أرقام سريعة','متدربين وبرامج وتشيك-إن والتزام',A('railGo','dash','dash-stats')),
   ch('متدربينك','متابعة وتفاصيل كل متدرب',A('railGo','dash','dash-trainees')),
-  ch('دعوة متدرب جديد','كود الدعوة',A('railGo','dash','dash-invite'))]};
+  ch('اعمل حساب متدرب','اسم مستخدم وكلمة سر مؤقتة',A('railGo','dash','dash-invite'))]};
+ if(key==='master')return {icon:'coach',title:'إدارة المدربين',desc:'موافقة الماستر على حسابات وأجهزة المدربين',choices:[
+  ch('افتح إدارة المدربين','',A('railGo','master',''),1),
+  ch('طلبات حسابات المدربين','حساب جديد + جهازه الأول',A('railGo','master','master-pending')),
+  ch('طلبات أجهزة المدربين','بديل للقديم أو جهاز إضافي',A('railGo','master','master-devices')),
+  ch('كل المدربين','الحالة والأجهزة وحد الأجهزة',A('railGo','master','master-coaches'))]};
  if(key==='assess')return {icon:'assess',title:'تقييم عميل جديد',desc:'أول خطوة مع أي عميل: وزن وطول وعمر',choices:[
   ch('ابدأ التقييم','',A('railGo','assess','as-basic'),1),
   ch('نمط حياته وخبرته','نشاط وخطوات وأيام تمرين وإصابات',A('railGo','assess','as-life')),
@@ -735,7 +759,7 @@ function railPanel(key){
   ch('مين هيستلم؟','اختار عميل أو أكتر',A('railGo','assign','as-who'),1),
   ch('تفاصيل الإرسال','تاريخ البداية والمدة ورسالتك',A('railGo','assign','as-details')),
   ch('البريف السريع','ملخص الجدول اللي هيوصل للعميل',A('railGo','assign','as-brief')),
-  ch('متدرب جديد','ادعيه بكود الدعوة',A('railGo','assign','as-new'))]};
+  ch('متدرب جديد','اعمل له حساب باسم مستخدم',A('railGo','assign','as-new'))]};
  return {icon:'flame',title:'تمرين النهارده',desc:'يومك كله من هنا',choices:[
   ch('أسبوعك وتمرين النهارده','',A('railGo','trainee','tr-week'),1),
   ch('بريف برنامجك','جدولك كله في نظرة سريعة',A('railGo','trainee','tr-brief')),
@@ -749,10 +773,10 @@ function renderRail(){
  if(!S.account){$('#sideRail').innerHTML='';$('#sidePanelWrap').innerHTML='';return}
  const secs=railSections();
  const who=S.account.role==='coach'
-  ?'حساب المدرب — '+esc(S.account.name)
+  ?(S.account.isMaster?'حساب الماستر — ':'حساب المدرب — ')+esc(S.account.name)
   :(S.mode==='coach'?'حساب المتدرب':'حساب '+esc(S.account.name)+' • مدربك '+esc(S.coachProfile.name));
  let h='<button class="railBrand" '+A('railHome')+' aria-label="GYMK Coach — الرئيسية"><span class="logoMark">G</span>'+
-  '<span class="railBrandTxt"><b>GYMK Coach</b><span>'+who+'</span><em class="previewTag">تجربة حسابات — معاينة</em></span></button>';
+  '<span class="railBrandTxt"><b>GYMK Coach</b><span>'+who+'</span><em class="previewTag">حسابات حقيقية</em></span></button>';
  h+=secs.map((s,i)=>'<button class="railBtn'+(railActive(s.key)?' on':'')+(S.railSection===s.key?' panelOn':'')+'" style="--i:'+i+'" '+
   A('railSection',s.key)+' aria-label="'+s.label+'" aria-expanded="'+(S.railSection===s.key)+'"'+(railActive(s.key)?' aria-current="page"':'')+
   '><span class="railIco">'+railIcon(s.icon)+'</span><span class="railLbl">'+s.label+'</span></button>').join('');
@@ -808,6 +832,7 @@ function render(){renderRail();const app=$('#app');
  else if(S.screen==='tdetail')app.innerHTML=vTDetail();
  else if(S.screen==='ai')app.innerHTML=vAI();
  else if(S.screen==='assess')app.innerHTML=vAssess();
+ else if(S.screen==='master')app.innerHTML=vDash();
  app.innerHTML=pilotBanner()+app.innerHTML;
 }
 /* ===== لوحة المدرب ===== */
@@ -835,11 +860,11 @@ function vDash(){
  (waNum(coachWa())?'<span class="tag g" style="margin-top:18px">المتدربين يقدروا يكلموك واتساب ✓</span>'
                   :'<span class="tag y" style="margin-top:18px">لسه ما حطتش رقمك — حطه عشان المتدرب يكلمك من حسابه</span>')+
  '</div></section>'+
- secHead(4,'دعوة متدرب جديد','كده العميل بيعمل حسابه وبيتربط بيك انت بس.','dash-invite')+
+ secHead(4,'اعمل حساب متدرب','انت اللي بتعمل حساب عميلك باسم مستخدم وكلمة سر مؤقتة، وهو يدخل بيهم ويغيّر كلمة السر أول مرة.','dash-invite')+
  '<section class="card">'+inviteHtml()+'</section>'+
  secHead(5,'حسابك المتزامن','','dash-real')+
  '<section class="card"><h2>بياناتك محفوظة ومتزامنة</h2>'+
- '<p class="sub">الدعوات والبرامج المنشورة وتسجيلات التمرين بتتحفظ في قاعدة البيانات وبتظهر عند المتدرب على موبايله. المساعد الذكي هنا بيقترح بحسابات وقواعد ثابتة وانت اللي تعتمد وتعدّل قبل أي إرسال — مفيش حاجة بتتبعت من نفسها.</p></section>';
+ '<p class="sub">حسابات المتدربين والبرامج المنشورة وتسجيلات التمرين بتتحفظ في قاعدة البيانات وبتظهر عند المتدرب على موبايله بعد موافقتك على جهازه. المساعد الذكي هنا بيقترح بحسابات وقواعد ثابتة وانت اللي تعتمد وتعدّل قبل أي إرسال — مفيش حاجة بتتبعت من نفسها.</p></section>';
 }
 function stat(n,l){return '<div class="card" style="padding:14px"><div class="statNum" dir="ltr" style="text-align:right">'+n+'</div><div class="statLbl">'+l+'</div></div>'}
 function tCard(t){
@@ -1577,7 +1602,7 @@ function vAssign(){
    '<span class="spacer"></span>'+
    '<button class="btn gold" style="padding:15px 26px;font-size:15px" '+A('openBrief','assign')+'>راجع البريف وابعت لـ '+S.assignSel.length+' عميل ←</button>'
   :'<button class="btn pri" style="padding:15px 26px;font-size:15px" '+A('go','builder')+'>ابنِ الجدول بنفسك الأول ←</button>')+'</div></section>'+
- secHead(4,'متدرب جديد','لسه معندوش حساب؟ اعمل دعوة خاصة بيه.','as-new')+
+ secHead(4,'متدرب جديد','لسه معندوش حساب؟ اعمل له حساب باسم مستخدم وكلمة سر مؤقتة.','as-new')+
  '<section class="card">'+inviteHtml()+'</section>';
 }
 function toggleAssign(id){const i=S.assignSel.indexOf(id);
@@ -2229,7 +2254,7 @@ function vAssess(){
  '<section class="card"><div class="row">'+
  '<button class="btn pri" '+A('assessAdd')+'>ضيفه كمتدرب وافتح خطته في المساعد</button>'+
  '<button class="btn gold" '+A('assessBuilder')+'>افتح التقسيمة اللي اخترتها في المنشئ</button></div>'+
- '<p class="sub" style="margin-top:10px">الإضافة هنا في المعاينة بس وبتفضل جوه الجلسة. في النسخة الحقيقية هيتعمل له حساب وبرنامجه وخطة أكله يوصلوه على حسابه بعد ما تعتمد وتبعت بنفسك.</p></section>';
+ '<p class="sub" style="margin-top:10px">التقييم بيتحفظ على جهازك، وبعدها اعمل للعميل حساب متدرب باسم مستخدم وكلمة سر مؤقتة من الرئيسية، وبرنامجه وخطة أكله هيوصلوه على حسابه بعد ما تعتمد وتبعت بنفسك.</p></section>';
 }
 function assessRefresh(){const el=document.getElementById('assessVerdict');if(el)el.innerHTML=assessVerdict()}
 function assessLive(key,val){S.assess[key]=val===''?'':+val;assessRefresh()}
