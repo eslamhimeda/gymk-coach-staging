@@ -632,7 +632,7 @@ async function logout(){
   const keepInvite = isValidInviteToken(REAL.inviteToken) ? REAL.inviteToken : null;
   const prevRole = REAL.profile && REAL.profile.role;
   try{ if(REAL.sb) await REAL.sb.auth.signOut(); }catch(e){}
-  REAL.user = null; REAL.profile = null; REAL.coach = null; REAL.needsProfile = false; REAL.needsInvite = false; S.customExercises = []; S.customSetupNeeded = false; REAL.customSignedUrls = {}; REAL.customDraft = null;
+  REAL.user = null; REAL.profile = null; REAL.coach = null; REAL.needsProfile = false; REAL.needsInvite = false; S.customExercises = []; S.customSetupNeeded = false; S.customLoadError = ''; REAL.customSignedUrls = {}; REAL.customDraft = null;
   REAL.inviteConflict = false; REAL.passwordMsg = ''; REAL.passwordError = ''; REAL.authDraft = {};
   S.account = null; trainees = []; S.screen = 'dash'; S.mode = keepInvite ? 'trainee' : 'coach'; S.railSection = null;
   REAL.authRole = keepInvite ? 'trainee' : (prevRole === 'trainee' ? 'trainee' : 'coach');
@@ -881,17 +881,55 @@ vTrainee = function(){
 const CUSTOM_BUCKET = 'exercise-videos';
 const CUSTOM_VIDEO_MAX = 50 * 1024 * 1024; // Effective cap: Supabase project global file-size limit is currently 50MB.
 const CUSTOM_THUMB_MAX = 5 * 1024 * 1024;
-function customSetupError(err){
-  const m = String((err && (err.message || err.code)) || err || '');
-  return /custom_exercises|custom_exercise_shares|exercise-videos|bucket not found|relation .* does not exist|PGRST205|42P01/i.test(m);
+function customErrText(err){
+  return [err && err.code, err && err.status, err && err.message, err && err.details, err && err.hint, err && err.error]
+    .filter(Boolean).join(' | ') || String(err || '');
 }
-function customErrAr(err){
-  if(customSetupError(err)) return 'لسه محتاج تفعيل تخزين الفيديوهات وجدول التمارين الخاصة في قاعدة البيانات — شغّل supabase/custom_exercises.sql الأول، وبعدها ارفع الفيديو تاني. التمرين ما اتحفظش بفيديو وهمي.';
-  const m = String((err && (err.message || err.code)) || err || '');
-  if(/row-level security|permission denied|42501/i.test(m)) return 'مش مسموح بالعملية دي — التمرين الخاص بيظهر ويتعدل من حساب المدرب صاحبه بس، والمتدرب يشوفه بس لو وصله في برنامجه أو مشاركة مباشرة.';
-  if(/payload too large|file size|exceeded/i.test(m)) return 'الفيديو أكبر من الحد المسموح (50 ميجا) — قصّه أو اضغطه لأقل من 50 ميجا وارفعه تاني.';
-  if(/mime|invalid.*type/i.test(m)) return 'نوع الملف مش مدعوم — ارفع فيديو MP4 أو MOV أو WebM.';
-  return errAr(err);
+function customSetupError(err){
+  // Only a genuinely missing table/bucket or a stale Data API schema cache is
+  // "not activated". A message merely naming custom_exercises (e.g. an RLS
+  // violation on that table) must NOT be reported as missing SQL.
+  const m = customErrText(err);
+  return /PGRST205|42P01|relation .* does not exist|could not find the table|schema cache|bucket not found/i.test(m);
+}
+function customDiag(err){
+  const raw = customErrText(err).replace(/\s+/g, ' ').trim().slice(0, 220);
+  return raw ? ' (تشخيص: ' + raw + ')' : '';
+}
+function customErrAr(err, stage){
+  const m = customErrText(err);
+  const where = stage === 'upload' ? 'رفع الفيديو للتخزين الخاص'
+    : stage === 'share' ? 'مشاركة التمرين مع المتدرب المختار'
+    : stage === 'load' ? 'تحميل التمارين الخاصة'
+    : stage === 'delete' ? 'حذف التمرين الخاص'
+    : stage === 'signed-url' ? 'تشغيل الفيديو الخاص'
+    : 'حفظ التمرين الخاص';
+  let msg;
+  if(/bucket not found/i.test(m))
+    msg = 'مخزن الفيديوهات الخاص (exercise-videos) مش موجود في Supabase — ده جزء التفعيل الناقص، شغّل supabase/custom_exercises.sql وبعدها جرّب تاني.';
+  else if(/PGRST205|42P01|relation .* does not exist|could not find the table|schema cache/i.test(m))
+    msg = 'جدول التمارين الخاصة مش ظاهر لواجهة البيانات (Data API) — شغّل supabase/custom_exercises.sql تاني عشان الصلاحيات وتحديث كاش السكيما، وبعدها جرّب تاني.';
+  else if(/permission denied for (table|schema|function)|42501/i.test(m) && !/row-level security/i.test(m))
+    msg = 'صلاحيات قاعدة البيانات ناقصة لحساب المدرب المسجل (GRANT) أثناء ' + where + ' — شغّل supabase/custom_exercises.sql المحدث وبعدها جرّب تاني.';
+  else if(/row-level security/i.test(m))
+    msg = 'سياسة الخصوصية (RLS) رفضت ' + where + ' — اتأكد إنك داخل بحساب المدرب صاحب التمرين وإن ملفك مسجل كمدرب. لو انت المدرب فعلًا، شغّل supabase/custom_exercises.sql المحدث عشان سياسات الجدول والتخزين تتظبط.';
+  else if(/23503|foreign key/i.test(m))
+    msg = 'ملف المدرب مش مربوط بصف في جدول profiles، فحفظ التمرين اترفض — سجل خروج وادخل تاني وكمل ملف المدرب الأول.';
+  else if(/23514|check constraint/i.test(m))
+    msg = 'في قيمة في بيانات التمرين بره الحدود المسموحة (زي مستوى غير معروف أو حجم فيديو فوق 50 ميجا) — راجع الحقول وحاول تاني.';
+  else if(/payload too large|file size|exceeded|413/i.test(m))
+    msg = 'الفيديو أكبر من الحد المسموح (50 ميجا) — قصّه أو اضغطه لأقل من 50 ميجا وارفعه تاني.';
+  else if(/mime|invalid.*type|415/i.test(m))
+    msg = 'نوع الملف مش مدعوم في مخزن الفيديوهات — ارفع فيديو MP4 أو MOV أو WebM، والصورة المصغرة JPG أو PNG أو WebP.';
+  else if(/already exists|duplicate|409/i.test(m))
+    msg = 'في ملف أو تمرين بنفس المعرف موجود قبل كده — جرّب الحفظ تاني وهيتعمل معرف جديد للفيديو.';
+  else if(/jwt|token.*expired|not authenticated|401/i.test(m))
+    msg = 'جلسة الدخول انتهت — سجل خروج وادخل بحساب المدرب تاني وبعدين احفظ التمرين.';
+  else if(/failed to fetch|network|load failed/i.test(m))
+    msg = 'الاتصال قطع أثناء ' + where + ' — اتأكد من النت وحاول تاني، التمرين ما اتحفظش.';
+  else
+    msg = 'حصل خطأ أثناء ' + where + ' والتمرين ما اتحفظش بفيديو وهمي.';
+  return msg + customDiag(err);
 }
 function mapCustomExercise(row, shares){
   const steps = String(row.instructions || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean);
@@ -923,10 +961,11 @@ async function loadCustomExercises(){
     const mapped = (data || []).map(r => mapCustomExercise(r, shares));
     const snapshots = (S.customExercises || []).filter(e => e.custom && !mapped.find(x => x.id === e.id));
     S.customExercises = mapped.concat(snapshots);
-    S.customSetupNeeded = false;
+    S.customSetupNeeded = false; S.customLoadError = '';
   }catch(err){
-    if(customSetupError(err)){ S.customSetupNeeded = true; return; }
-    throw err;
+    S.customSetupNeeded = customSetupError(err);
+    S.customLoadError = customErrAr(err, 'load');
+    return;
   }
 }
 function fmtBytes(n){
@@ -954,7 +993,7 @@ function openCustomExerciseForm(editId, returnTo){
     '<p class="sub" style="margin:6px 0 0">تمرين فاضي تمامًا وانت تملاه: اسم وتعليمات وفيديو من عندك لو متاح.</p></div>' +
     '<button class="iconBtn" ' + A('closeSheet') + ' aria-label="إغلاق">✕</button></div>' +
     '<div class="okBox" style="margin:12px 0"><b>خصوصية التمرين:</b> تمرين خاص بيك، مش ظاهر لأي مدرب تاني، والمتدرب يشوفه بس لو حطيته في برنامجه أو شاركته معاه هو بالذات.</div>' +
-    (S.customSetupNeeded ? '<div class="errBox">لسه محتاج تفعيل تخزين الفيديوهات وجدول التمارين الخاصة في قاعدة البيانات قبل الحفظ.</div>' : '') +
+    (S.customLoadError ? '<div class="errBox">' + esc(S.customLoadError) + '</div>' : '') +
     '<div class="customForm">' +
     customField('ceName','اسم التمرين *','<input class="inp" id="ceName" placeholder="اكتب اسم التمرين زي ما تحب المتدرب يشوفه" value="' + esc(e ? e.name : '') + '">') +
     '<div class="row">' +
@@ -1069,8 +1108,9 @@ async function saveCustomExercise(){
   d.busy = true;
   if(btn){ btn.disabled = true; btn.textContent = d.videoFile ? 'جاري رفع الفيديو وحفظ التمرين…' : 'جاري حفظ التمرين الخاص…'; }
   if(msg) msg.innerHTML = '<div class="noteBox">بنحفظ التمرين خاص بيك' + (d.videoFile ? ' وبنرفع الفيديو لتخزين خاص' : '') + '… ما تقفلش الشاشة.</div>';
-  const uploaded = []; let metadataSaved = false;
+  const uploaded = []; let metadataSaved = false; let stage = 'save';
   try{
+    stage = 'upload';
     if(videoPath){ await uploadCustomObject(videoPath, d.videoFile); uploaded.push(videoPath); }
     if(thumbPath){ await uploadCustomObject(thumbPath, d.thumbFile); uploaded.push(thumbPath); }
     const row = {
@@ -1087,6 +1127,7 @@ async function saveCustomExercise(){
       thumbnail_path: thumbPath || (d.removeThumb ? null : (existing ? existing.thumbnailPath : null)),
       visibility: 'private'
     };
+    stage = 'save';
     let saved;
     if(d.editId){
       const {data, error} = await REAL.sb.from('custom_exercises').update(row)
@@ -1097,6 +1138,7 @@ async function saveCustomExercise(){
       if(error) throw error; saved = data;
     }
     metadataSaved = true;
+    stage = 'share';
     const selected = [...document.querySelectorAll('.ceShare:checked')].map(x => x.value);
     const del = await REAL.sb.from('custom_exercise_shares').delete()
       .eq('exercise_id', exerciseId).eq('coach_id', REAL.profile.id);
@@ -1133,7 +1175,7 @@ async function saveCustomExercise(){
     }
   }catch(err){
     if(!metadataSaved) await removeCustomObjects(uploaded);
-    const text = customErrAr(err);
+    const text = customErrAr(err, stage);
     if(msg) msg.innerHTML = '<div class="errBox">' + esc(text) + '</div>';
     toast(text);
   }finally{
@@ -1147,7 +1189,7 @@ async function deleteCustomExercise(id){
   if(!confirm('تحذف «' + e.name + '» من تمارينك الخاصة؟ البرامج اللي اتبعتت قبل كده هتفضل محتفظة بنسخة التمرين، لكن الفيديو الخاص هيتشال.')) return;
   const {error} = await REAL.sb.from('custom_exercises').delete()
     .eq('id', e.customId).eq('coach_id', REAL.profile.id);
-  if(error){ toast(customErrAr(error)); return; }
+  if(error){ toast(customErrAr(error, 'delete')); return; }
   await removeCustomObjects([e.videoPath, e.thumbnailPath]);
   S.customExercises = S.customExercises.filter(x => x.id !== id);
   closeSheet(); render(); toast('اتحذف التمرين الخاص من مكتبتك');
@@ -1175,7 +1217,7 @@ async function hydrateCustomVideo(e){
       '<p class="small" style="margin-top:8px">فيديو المدرب الخاص — رابط التشغيل مؤقت وخاص بيك.</p>';
   }catch(err){
     if(document.body.contains(box))
-      box.innerHTML = '<div class="errBox">الفيديو الخاص ما اشتغلش: ' + esc(customErrAr(err)) + '</div>';
+      box.innerHTML = '<div class="errBox">الفيديو الخاص ما اشتغلش: ' + esc(customErrAr(err, 'signed-url')) + '</div>';
   }
 }
 const _openExercise = openExercise;
