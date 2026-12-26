@@ -1,8 +1,12 @@
 /* ============================================================================
    GYMK Coach — real backend layer (Supabase)
    Master (Eslam) approves every coach account and every extra coach
-   device. Coach login: email magic link OR email+password; a new coach
-   signup stays pending (no coach data) until master approval, with one
+   device. New coaches sign up with a one-time master invite code plus
+   username+password; their real email is stored for confirmation/contact/
+   recovery only and no email is sent, so email rate limits cannot block
+   signup. Coach login is username+password, with the existing master/
+   existing-coach email magic link and email+password as fallback. A new
+   coach stays pending (no coach data) until master approval, with one
    approved device by default. Master may also work as a coach.
    Trainee login: username+password ONLY. Trainee accounts are issued by the
    coach (Edge Function coach-trainee-admin) with a temporary password the
@@ -32,7 +36,8 @@ const REAL = {
   resetFor:null, resetDraft:{},
   masterCoaches:[], masterError:'', masterResetFor:null, masterResetDraft:{},
   masterLimitDraft:{}, masterCredSuccess:null,
-  masterInviteDraft:{name:'', whatsapp:''}, masterInviteError:''
+  masterInviteDraft:{name:'', whatsapp:''}, masterInviteError:'',
+  masterInviteCode:null, masterInviteBusy:false
 };
 REAL.authRole = REAL.inviteToken ? 'trainee' : 'coach';
 
@@ -217,7 +222,23 @@ function usernameError(raw){
   return '';
 }
 function internalEmail(username){ return normalizeUsername(username) + '@trainee.gymkcoach.local'; }
-function isInternalEmail(email){ return /@trainee\.gymkcoach\.local$/i.test(String(email || '')); }
+function isInternalEmail(email){ return /@(trainee|coach)\.gymkcoach\.local$/i.test(String(email || '')); }
+/* ---------- coach invite code + username login ---------- */
+function normalizeCoachInviteCode(raw){
+  return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+}
+function coachInviteCodeError(raw){
+  const code = normalizeCoachInviteCode(raw);
+  if(!code) return 'اكتب كود الدعوة اللي الماستر بعته لك الأول.';
+  if(!/^GYMK-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$/.test(code))
+    return 'كود الدعوة مش بصيغة صح — انسخه زي ما وصلك بالظبط: GYMK-XXXX-XXXX-XXXX.';
+  return '';
+}
+function coachLoginIdentifier(raw){
+  const v = String(raw || '').trim();
+  if(v.indexOf('@') >= 0) return {kind:'email', value:v.toLowerCase()};
+  return {kind:'username', value:normalizeUsername(v)};
+}
 /* ---------- temporary password + strength ---------- */
 function generateTempPassword(){
   const sets = ['ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnpqrstuvwxyz', '23456789', '!@#$%*?-_'];
@@ -404,7 +425,20 @@ function errAr(err, ctx){
   if(/COACH_NOT_APPROVED/i.test(m)) return 'حساب المدرب لسه مش معتمد من الماستر، فالعملية دي مش متاحة دلوقتي.';
   if(/MASTER_ONLY/i.test(m)) return 'العملية دي للماستر بس — المدرب ما يقدرش يوافق على حسابه أو جهاز إضافي بنفسه.';
   if(/profiles_coach_whatsapp_unique|coach_whatsapp.*unique/i.test(m)) return 'رقم الواتساب ده مستخدم في حساب مدرب تاني — كل مدرب له حساب واحد. ادخل بحسابك الأصلي أو كلّم الماستر.';
-  if(/USERNAME_TAKEN|username.*(taken|exists|already)/i.test(m)) return 'اسم المستخدم ده مستخدم قبل كده — اختار اسم مستخدم تاني للمتدرب.';
+  if(/COACH_INVITE_NOT_FOUND/i.test(m)) return 'كود الدعوة ده مش موجود — راجعه زي ما وصلك، أو اطلب من الماستر كود جديد.';
+  if(/COACH_INVITE_USED/i.test(m)) return 'كود الدعوة ده اتستخدم خلاص — كل كود بيشتغل مرة واحدة. اطلب من الماستر كود جديد.';
+  if(/COACH_INVITE_EXPIRED/i.test(m)) return 'كود الدعوة ده صلاحيته خلصت — اطلب من الماستر كود جديد.';
+  if(/COACH_INVITE_REVOKED/i.test(m)) return 'كود الدعوة ده اتلغى من الماستر — اطلب منه كود جديد.';
+  if(/COACH_INVITE_WHATSAPP_MISMATCH/i.test(m)) return 'كود الدعوة ده مربوط برقم واتساب تاني — سجل بنفس الرقم اللي الدعوة اتبعتت عليه، أو اطلب من الماستر دعوة جديدة.';
+  if(/COACH_INVITE_INVALID/i.test(m)) return 'كود الدعوة مش بصيغة صح — انسخه زي ما وصلك بالظبط: GYMK-XXXX-XXXX-XXXX.';
+  if(/COACH_INVITE_CLAIMED/i.test(m)) return 'الكود ده بيتم استخدامه دلوقتي — استنى دقيقة وجرب تاني، أو اطلب من الماستر كود جديد.';
+  if(/EMAIL_TAKEN/i.test(m)) return 'الإيميل ده له حساب بالفعل — ادخل باسم المستخدم أو الإيميل وكلمة السر، أو كلّم الماستر.';
+  if(/WHATSAPP_TAKEN/i.test(m)) return 'رقم الواتساب ده مستخدم في حساب مدرب تاني — كل مدرب له حساب واحد. ادخل بحسابك الأصلي أو كلّم الماستر.';
+  if(/USERNAME_RESERVED/i.test(m)) return 'اسم المستخدم ده محجوز — اختار اسم تاني.';
+  if(/USERNAME_TAKEN|username.*(taken|exists|already)/i.test(m))
+    return ctx === 'coach'
+      ? 'اسم المستخدم ده مستخدم قبل كده — اختار اسم مستخدم تاني.'
+      : 'اسم المستخدم ده مستخدم قبل كده — اختار اسم مستخدم تاني للمتدرب.';
   if(/USERNAME_INVALID|INVALID_USERNAME/i.test(m)) return 'اسم المستخدم مش مظبوط — لازم يبقى من 3 لـ 32 حرف، حروف إنجليزي صغيرة وأرقام و . أو _ أو - بس.';
   if(/ACCESS_DISABLED|ACCOUNT_DISABLED|access_disabled/i.test(m))
     return ctx === 'coach'
@@ -459,7 +493,8 @@ function clearPending(){ try{ localStorage.removeItem('gymk_pending_profile'); }
 /* ---------- email + password helpers ---------- */
 function captureAuthDraft(){
   const d = Object.assign({}, REAL.authDraft || {});
-  const map = {realName:'name', realWhats:'whatsapp', realEmail:'email', traineeUsername:'username'};
+  const map = {realName:'name', realWhats:'whatsapp', realEmail:'email', traineeUsername:'username',
+    coachInviteCode:'inviteCode', coachUsername:'coachUsername', realLoginId:'loginId'};
   Object.keys(map).forEach(id => {
     const el = document.getElementById(id);
     if(el) d[map[id]] = el.value;
@@ -493,8 +528,9 @@ function validateNewPassword(password, confirm){
   return '';
 }
 function collectAuthForm(mode){
-  // Coach form only. Trainee accounts are issued by the coach and log in
-  // with username+password; nothing here can create a trainee profile.
+  // Legacy coach email form (magic link / email+password fallback for the
+  // master and existing coaches). New-coach signup is code-first and uses
+  // collectCoachCodeSignup(); trainee accounts are issued by the coach.
   captureAuthDraft();
   const email = fieldVal('realEmail').toLowerCase();
   const name = fieldVal('realName'), whats = fieldVal('realWhats');
@@ -533,12 +569,12 @@ pilotBanner = function(){
       esc(REAL.profile.display_name) + ' (' + roleLabelAr(REAL.profile.role) + ')' +
       (isCoachLikeProfile(REAL.profile) && REAL.user && REAL.user.email && !isInternalEmail(REAL.user.email)
         ? ' • <span dir="ltr">' + esc(REAL.user.email) + '</span>' : '') +
-      (REAL.profile.role === 'trainee' && REAL.profile.username
+      (REAL.profile.username
         ? ' • اسم المستخدم: <span dir="ltr">' + esc(REAL.profile.username) + '</span>' : '') +
       '</span>' +
       '<button class="btn sm" ' + A('realRefresh') + '>تحديث البيانات</button>' +
       '<button class="btn sm ghost" ' + A('realLogout') + '>تسجيل خروج</button></div></div>';
-  return '<div class="noteBox" style="margin-bottom:12px"><b>GYMK Coach</b> — المدرب يدخل بالإيميل بعد موافقة الماستر على حسابه وجهازه، والمتدرب يدخل باسم المستخدم وكلمة السر اللي مدربه عملهاله. رقم الواتساب للتواصل بس ومش وسيلة دخول.</div>';
+  return '<div class="noteBox" style="margin-bottom:12px"><b>GYMK Coach</b> — المدرب الجديد يسجل بكود دعوة من الماستر ويدخل باسم المستخدم وكلمة السر بعد موافقة الماستر على حسابه وجهازه، والمتدرب يدخل باسم المستخدم وكلمة السر اللي مدربه عملهاله. الإيميل للتأكيد واستعادة الحساب بس.</div>';
 };
 
 /* ---------- auth UI ---------- */
@@ -621,7 +657,7 @@ vAuth = function(){
       '<p class="sub">حسابك هيبقى: <b>مدرب مستني موافقة الماستر</b> — كل مدرب له حساب واحد وجهاز واحد افتراضيًا، وبعد الموافقة هتعمل من لوحتك حساب لكل متدرب باسم مستخدم وكلمة سر مؤقتة.</p>' +
       '<div class="row">' + authField('realName', 'اسمك كمدرب', 'مثال: كابتن إسلام', 'text', p.name || '', 1) +
       authField('realWhats', 'رقم الواتساب (للتواصل)', '0100…', 'tel', p.whatsapp || '', 1) + '</div>' +
-      '<p class="small" style="margin:10px 0">رقم الواتساب مش وسيلة دخول ومش بيظهر غير للمتدربين المرتبطين بيك. دخولك دايمًا بالإيميل.</p>' +
+      '<p class="small" style="margin:10px 0">رقم الواتساب مش وسيلة دخول ومش بيظهر غير للمتدربين المرتبطين بيك. الإيميل للتأكيد واستعادة الحساب بس، والدخول باسم المستخدم وكلمة السر.</p>' +
       '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + A('realSaveProfile') + '>ابعت طلب حساب المدرب للماستر</button>' +
       '<button class="btn ghost" style="width:100%;margin-top:8px" ' + A('realLogout') + '>تسجيل خروج</button>' +
       '</section></div>';
@@ -636,29 +672,48 @@ vAuth = function(){
         '<p class="sub">الكود اللي في اللينك مش كود دعوة حقيقي. المدرب يدخل بالإيميل من تبويب «دخول المدرب»، والمتدرب يدخل باسم المستخدم وكلمة السر اللي مدربه عملهاله من تبويب «دخول المتدرب».</p>' +
         '<button class="btn gold" style="width:100%;margin-top:10px" ' + A('realCancelInvite') + '>تجاهل اللينك ده</button></section>'
       : '');
-  const coachForm =
+  const coachModeTabs =
     '<div class="authModes" role="tablist" aria-label="طريقة دخول المدرب">' +
-      '<button type="button" class="btn ' + (REAL.authMode === 'magic' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','magic') + '>لينك الإيميل</button>' +
-      '<button type="button" class="btn ' + (REAL.authMode === 'password' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','password') + '>الدخول بكلمة سر</button>' +
       '<button type="button" class="btn ' + (REAL.authMode === 'signup' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','signup') + '>حساب مدرب جديد</button>' +
-    '</div><div class="row">' +
+      '<button type="button" class="btn ' + (REAL.authMode === 'password' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','password') + '>الدخول بكلمة سر</button>' +
+      '<button type="button" class="btn ' + (REAL.authMode === 'magic' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','magic') + '>لينك الإيميل</button>' +
+    '</div>';
+  const coachNameWhats =
+    '<div class="row">' +
       authField('realName', 'اسمك كمدرب', 'مثال: كابتن إسلام', 'text', authDraftValue('name', p.name || ''), 1) +
-      authField('realWhats', 'رقم الواتساب (للتواصل)', '0100…', 'tel', authDraftValue('whatsapp', p.whatsapp || ''), 1) +
-    '</div><div class="row">' +
-      authField('realEmail', 'إيميل المدرب (وسيلة الدخول)', 'you@example.com', 'email', authDraftValue('email', p.email || ''), 1) +
-    '</div>' +
-    (REAL.authMode === 'password'
-      ? '<div class="row">' + passwordField('realPassword', 'كلمة سر المدرب', 'current-password', 1) + '</div>' +
-        '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordLogin') + '>ادخل لوحة المدرب بكلمة السر</button>' +
-        '<p class="small" style="margin:12px 0 6px">لو لسه ما عملتش كلمة سر لحسابك كمدرب، ادخل مرة بلينك الإيميل وبعدين اعملها من <b>إعدادات حسابك</b> في لوحتك.</p>'
-      : REAL.authMode === 'signup'
-      ? '<div class="row">' + passwordField('realPassword', 'اعمل كلمة سر للمدرب', 'new-password', 1, true) +
+      authField('realWhats', 'رقم الواتساب', '0100…', 'tel', authDraftValue('whatsapp', p.whatsapp || ''), 1) +
+    '</div>';
+  const coachForm = coachModeTabs + (REAL.authMode === 'signup'
+    ? '<p class="small" style="margin:0 0 10px">التسجيل بكود دعوة من الماستر بس، ومفيش إيميل تأكيد هيتبعت ولا حد إرسال هيوقفك. <b>الإيميل للتأكيد واستعادة الحساب بس، الدخول باسم المستخدم وكلمة السر.</b> بعد التسجيل حسابك وجهازك الأول هيستنوا موافقة الماستر.</p>' +
+      '<div class="row"><div class="field half"><label class="f" for="coachInviteCode">كود الدعوة من الماستر</label>' +
+      '<input class="inp" id="coachInviteCode" type="text" dir="ltr" style="text-align:left" placeholder="GYMK-XXXX-XXXX-XXXX" value="' +
+      esc(authDraftValue('inviteCode', '')) + '" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false"></div>' +
+      '<div class="field half"><label class="f" for="coachUsername">اسم المستخدم (للدخول)</label>' +
+      '<input class="inp" id="coachUsername" type="text" dir="ltr" style="text-align:left" placeholder="coach.name" value="' +
+      esc(authDraftValue('coachUsername', '')) + '" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false">' +
+      '<span class="small">3 لـ 32 حرف: حروف إنجليزي صغيرة وأرقام و . أو _ أو - بس.</span></div></div>' +
+      coachNameWhats +
+      '<div class="row">' +
+        authField('realEmail', 'إيميلك (للتأكيد واستعادة الحساب بس)', 'you@example.com', 'email', authDraftValue('email', p.email || ''), 1) +
+      '</div>' +
+      '<div class="row">' + passwordField('realPassword', 'اعمل كلمة سر للمدرب', 'new-password', 1, true) +
         passwordField('realPassword2', 'أكد كلمة السر', 'new-password', 1) + '</div>' +
-        '<p class="small" style="margin:0 0 10px">كلمة السر 8 حروف على الأقل وفيها حروف وأرقام، وما تستخدمهاش في حسابات تانية. ده طلب حساب مدرب جديد: الماستر لازم يوافق على حسابك وجهازك الأول قبل ما اللوحة تفتح، وكل مدرب له حساب واحد وجهاز واحد افتراضيًا.</p>' +
-        '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordSignup') + '>ابعت طلب حساب مدرب جديد</button>' +
-        '<p class="small" style="margin:12px 0 6px">حسب إعدادات المشروع، ممكن يوصلك إيميل تأكيد ولازم تدوس اللينك اللي فيه قبل أول دخول. بعد الدخول هتستنى موافقة الماستر.</p>'
-      : '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realSendEmail') + '>ابعت لي لينك دخول المدرب على الإيميل</button>' +
-        '<p class="small" style="margin:12px 0 6px">هيوصلك إيميل فيه <b>لينك دخول</b> — افتحه من نفس الموبايل والمتصفح وهتدخل لوحة المدرب على طول. بعد ما تدخل تقدر تعمل كلمة سر من إعدادات حسابك عشان تدخل بعد كده من غير إيميلات.</p>');
+      '<p class="small" style="margin:0 0 10px">كلمة السر 8 حروف على الأقل وفيها حروف وأرقام، وما تستخدمهاش في حسابات تانية. الكود بيشتغل مرة واحدة وصلاحيته 7 أيام، ولو مربوط برقم واتساب لازم تسجل بنفس الرقم.</p>' +
+      '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordSignup') + '>اعمل حسابي بكود الدعوة</button>'
+    : REAL.authMode === 'password'
+    ? '<div class="row"><div class="field half"><label class="f" for="realLoginId">اسم المستخدم أو الإيميل</label>' +
+      '<input class="inp" id="realLoginId" type="text" dir="ltr" style="text-align:left" placeholder="username أو you@example.com" value="' +
+      esc(authDraftValue('loginId', authDraftValue('coachUsername', p.email || ''))) + '" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false">' +
+      '<span class="small">المدرب الجديد يدخل باسم المستخدم. الإيميل بديل للماستر والحسابات القديمة.</span></div>' +
+      passwordField('realPassword', 'كلمة سر المدرب', 'current-password', 1) + '</div>' +
+      '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordLogin') + '>ادخل لوحة المدرب</button>' +
+      '<p class="small" style="margin:12px 0 6px">لسه ما عندكش حساب؟ اطلب كود دعوة من الماستر وسجل من <b>«حساب مدرب جديد»</b> — من غير إيميل تأكيد.</p>'
+    : coachNameWhats +
+      '<div class="row">' +
+        authField('realEmail', 'إيميل المدرب', 'you@example.com', 'email', authDraftValue('email', p.email || ''), 1) +
+      '</div>' +
+      '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realSendEmail') + '>ابعت لي لينك دخول المدرب على الإيميل</button>' +
+      '<p class="small" style="margin:12px 0 6px">لينك الإيميل بديل للماستر والحسابات القديمة بس. المدرب الجديد يسجل بكود دعوة من <b>«حساب مدرب جديد»</b> ويدخل باسم المستخدم وكلمة السر من غير ما يستنى إيميل.</p>');
   const traineeForm =
     '<div class="row"><div class="field half"><label class="f" for="traineeUsername">اسم المستخدم</label>' +
     '<input class="inp" id="traineeUsername" type="text" dir="ltr" style="text-align:left" placeholder="username" value="' +
@@ -673,7 +728,7 @@ vAuth = function(){
     (S.authError ? '<div class="errBox">' + esc(S.authError) + '</div>' : '') +
     (REAL.authMsg ? '<div class="okBox" style="margin-bottom:12px">' + esc(REAL.authMsg) + '</div>' : '') +
     '<div class="grid two authTabs" role="tablist" aria-label="دخول المدرب أو المتدرب" style="margin-bottom:14px">' +
-      authTabBtn('coach', 'دخول المدرب', 'بالإيميل بعد موافقة الماستر على الحساب والجهاز، أو ابعت طلب مدرب جديد.') +
+      authTabBtn('coach', 'دخول المدرب', 'باسم المستخدم وكلمة السر بعد موافقة الماستر، والتسجيل الجديد بكود دعوة منه.') +
       authTabBtn('trainee', 'دخول المتدرب', 'باسم المستخدم وكلمة السر اللي مدربك عملهم لك بس.') +
     '</div>' +
     (REAL.authRole === 'trainee' ? traineeForm : coachForm) +
@@ -691,23 +746,93 @@ async function signInEmail(){
   else REAL.authMsg = 'اتبعت لينك دخول المدرب لإيميلك ✓ افتح الإيميل من نفس الجهاز والمتصفح ودوس اللينك. لو ده حساب مدرب جديد أو جهاز جديد، هتستنى موافقة الماستر قبل ما اللوحة تفتح. بص في الـ Spam لو ما وصلش في دقيقة.';
   render();
 }
+async function invokeFunction(name, body){
+  const {data, error} = await REAL.sb.functions.invoke(name,
+    {body, headers: {'x-device-id': REAL.deviceId}});
+  if(error){
+    let payload = null;
+    try{ if(error.context && error.context.clone) payload = await error.context.clone().json(); }catch(e){}
+    if(!payload){ try{ if(error.context && error.context.json) payload = await error.context.json(); }catch(e){} }
+    const err = (payload && (payload.error || payload)) || {};
+    throw {code: err.code || error.code || '',
+      message: err.message || error.message || 'الخدمة ما ردتش — اتأكد من النت وجرب تاني.'};
+  }
+  if(data && (data.error || data.ok === false)){
+    const err = data.error || data;
+    throw {code: err.code || '', message: err.message || 'العملية ما كملتش — جرب تاني.'};
+  }
+  return data || {};
+}
 async function signInPassword(){
-  const form = collectAuthForm('password');
-  if(!form) return;
+  captureAuthDraft();
+  const ident = coachLoginIdentifier(fieldVal('realLoginId'));
   const passwordEl = document.getElementById('realPassword');
   const password = passwordEl ? passwordEl.value : '';
+  if(!ident.value){ S.authError = 'اكتب اسم المستخدم أو الإيميل عشان تدخل.'; render(); return; }
   if(!password){ S.authError = 'اكتب كلمة السر عشان تدخل.'; render(); return; }
-  REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري الدخول بكلمة السر…'; render();
-  const {data, error} = await REAL.sb.auth.signInWithPassword({email: form.email, password});
-  REAL.busy = false;
-  clearPasswordInputs();
-  if(error){ S.authError = errAr(error); REAL.authMsg = ''; render(); return; }
-  REAL.user = data && data.user ? data.user : REAL.user;
-  REAL.authMsg = '';
-  await loadAccount(true);
+  let email = ident.value;
+  if(ident.kind === 'email'){
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || isInternalEmail(email)){
+      S.authError = 'الإيميل مش مظبوط — راجعه، أو ادخل باسم المستخدم بتاعك.'; render(); return;
+    }
+  }else{
+    const uErr = usernameError(ident.value);
+    if(uErr){ S.authError = uErr; render(); return; }
+  }
+  REAL.authDraft = Object.assign({}, REAL.authDraft,
+    {loginId: ident.value, coachUsername: ident.kind === 'username' ? ident.value : REAL.authDraft.coachUsername});
+  REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري الدخول…'; render();
+  try{
+    if(ident.kind === 'username'){
+      const {data: resolved, error: resolveError} =
+        await REAL.sb.rpc('resolve_coach_login_email', {p_username: ident.value});
+      if(resolveError) throw resolveError;
+      if(!resolved) throw {code:'INVALID_CREDENTIALS', message:'invalid login credentials'};
+      email = String(resolved).toLowerCase();
+    }
+    const {data, error} = await REAL.sb.auth.signInWithPassword({email, password});
+    if(error) throw error;
+    REAL.busy = false;
+    clearPasswordInputs();
+    REAL.user = data && data.user ? data.user : REAL.user;
+    REAL.authMsg = '';
+    await loadAccount(true);
+  }catch(err){
+    REAL.busy = false;
+    clearPasswordInputs();
+    S.authError = /invalid login credentials/i.test(String((err && err.message) || err))
+      ? 'اسم المستخدم أو الإيميل أو كلمة السر مش صح — راجعهم وجرب تاني. لو نسيت كلمة السر، كلّم الماستر يعملك كلمة سر مؤقتة جديدة.'
+      : errAr(err, 'coach');
+    REAL.authMsg = '';
+    render();
+  }
+}
+function collectCoachCodeSignup(){
+  captureAuthDraft();
+  const code = normalizeCoachInviteCode(fieldVal('coachInviteCode'));
+  const name = fieldVal('realName');
+  const whats = fieldVal('realWhats');
+  const email = fieldVal('realEmail').toLowerCase();
+  const username = normalizeUsername(fieldVal('coachUsername'));
+  const codeErr = coachInviteCodeError(code);
+  if(codeErr){ S.authError = codeErr; render(); return null; }
+  if(name.length < 2){ S.authError = 'اكتب اسمك كمدرب الأول.'; render(); return null; }
+  if(!waE164(whats)){ S.authError = 'اكتب رقم واتسابك الصح بصيغة 0100… — كل مدرب له حساب واحد والماستر بيراجع الطلب بالرقم ده.'; render(); return null; }
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || isInternalEmail(email)){
+    S.authError = 'اكتب إيميلك الصح — الإيميل للتأكيد واستعادة الحساب بس، والدخول باسم المستخدم وكلمة السر.';
+    render(); return null;
+  }
+  const uErr = usernameError(username);
+  if(uErr){ S.authError = uErr; render(); return null; }
+  REAL.authDraft = Object.assign({}, REAL.authDraft,
+    {inviteCode: code, name, whatsapp: whats, email, coachUsername: username, loginId: username});
+  savePending({role:'coach', name, whatsapp: whats, email, invite: null});
+  return {code, name, whats, email, username};
 }
 async function signUpPassword(){
-  const form = collectAuthForm('signup');
+  // Code-first coach signup: no confirmation/magic email is sent, so the
+  // Supabase free email rate limit cannot block a new coach.
+  const form = collectCoachCodeSignup();
   if(!form) return;
   const passwordEl = document.getElementById('realPassword');
   const confirmEl = document.getElementById('realPassword2');
@@ -715,32 +840,37 @@ async function signUpPassword(){
   const confirm = confirmEl ? confirmEl.value : '';
   const invalid = validateNewPassword(password, confirm);
   if(invalid){ S.authError = invalid; render(); return; }
-  REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري إنشاء حسابك…'; render();
-  const redirectTo = appBase();
-  const {data, error} = await REAL.sb.auth.signUp({
-    email: form.email,
-    password,
-    options: {
-      emailRedirectTo: redirectTo,
-      data: {role:'coach', display_name: form.name, whatsapp: form.whats || null}
-    }
-  });
-  REAL.busy = false;
-  clearPasswordInputs();
-  if(error){ S.authError = errAr(error); REAL.authMsg = ''; render(); return; }
-  if(data && data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0){
-    S.authError = 'الإيميل ده له حساب بالفعل — ادخل بكلمة السر لو كنت عملتها، أو اطلب لينك دخول على الإيميل. نفس الإيميل ما ينفعش يبقى مدرب ومتدرب في نفس الوقت.';
-    REAL.authMode = 'password'; REAL.authMsg = ''; render(); return;
-  }
-  if(data && data.session){
-    REAL.user = data.session.user || data.user;
+  REAL.busy = true; S.authError = '';
+  REAL.authMsg = 'جاري إنشاء حساب المدرب بكود الدعوة…'; render();
+  try{
+    await invokeFunction('coach-invite-redeem', {
+      code: form.code, name: form.name, whatsapp: waE164(form.whats),
+      email: form.email, username: form.username, password
+    });
+  }catch(err){
+    REAL.busy = false;
+    clearPasswordInputs();
+    S.authError = errAr(err, 'coach');
     REAL.authMsg = '';
-    await loadAccount(true);
+    render();
     return;
   }
-  REAL.authMode = 'password';
-  REAL.authMsg = 'اتبعت طلب حساب المدرب ✓ ممكن يكون مطلوب تأكيد الإيميل قبل أول دخول: افتح إيميل التأكيد ودوس اللينك، وبعدين ادخل بنفس الإيميل وكلمة السر. حسابك وجهازك الأول هيستنوا موافقة الماستر قبل ما اللوحة تفتح.';
-  render();
+  // Account exists and is pending master approval. Sign in immediately so
+  // the first device registers with the approval request.
+  const {data, error} = await REAL.sb.auth.signInWithPassword(
+    {email: form.email, password});
+  REAL.busy = false;
+  clearPasswordInputs();
+  if(error){
+    REAL.authMode = 'password';
+    REAL.authMsg = 'اتعمل حساب المدرب ✓ ادخل دلوقتي باسم المستخدم وكلمة السر، وحسابك وجهازك الأول هيستنوا موافقة الماستر. مفيش إيميل تأكيد مطلوب.';
+    S.authError = '';
+    render();
+    return;
+  }
+  REAL.user = data && data.user ? data.user : REAL.user;
+  REAL.authMsg = '';
+  await loadAccount(true);
 }
 async function signInTrainee(){
   captureAuthDraft();
@@ -813,7 +943,7 @@ async function setAccountPassword(){
   REAL.passwordError = '';
   REAL.passwordMsg = REAL.profile.role === 'trainee'
     ? 'اتحفظت كلمة سر حسابك ✓ من المرة الجاية ادخل باسم المستخدم وكلمة السر الجديدة على طول.'
-    : 'اتحفظت كلمة سر حسابك ✓ من المرة الجاية تقدر تسجل خروج وتدخل بإيميلك وكلمة السر على طول، من غير لينك إيميل.';
+    : 'اتحفظت كلمة سر حسابك ✓ من المرة الجاية تقدر تسجل خروج وتدخل باسم المستخدم أو الإيميل وكلمة السر على طول، من غير لينك إيميل.';
   render();
   toast('اتحفظت كلمة السر ✓ تقدر تدخل بيها من المرة الجاية');
 }
@@ -829,7 +959,8 @@ async function saveProfile(preset){
   const whatsRaw = preset ? p.whatsapp : fieldVal('realWhats') || p.whatsapp || '';
   if(name.length < 2){ S.authError = 'اكتب اسمك كمدرب الأول.'; REAL.needsProfile = true; render(); return false; }
   if(!waE164(whatsRaw)){ S.authError = 'اكتب رقم واتسابك الصح بصيغة 0100… — كل مدرب له حساب واحد والماستر بيراجع الطلب بالرقم ده.'; REAL.needsProfile = true; render(); return false; }
-  const row = {id: REAL.user.id, role:'coach', display_name: name, whatsapp_e164: waE164(whatsRaw)};
+  const row = {id: REAL.user.id, role:'coach', display_name: name, whatsapp_e164: waE164(whatsRaw),
+    email: REAL.user.email && !isInternalEmail(REAL.user.email) ? String(REAL.user.email).toLowerCase() : null};
   const {data, error} = await REAL.sb.from('profiles').insert(row).select().single();
   if(error){
     if(String(error.code) === '23505'){
@@ -1713,13 +1844,15 @@ function masterDeviceHtml(c, d){
 function coachInviteLink(){
   return String(appBase() || '').split('#')[0];
 }
-function coachInviteMessage(name){
+function coachInviteMessage(name, code){
   const coachName = String(name || '').trim();
   return 'أهلًا كابتن' + (coachName ? ' ' + coachName : '') + '، بدعوك تجرب GYMK Coach لتنظيم برامج متدربينك وبعتها لهم ومتابعة تسجيلاتهم.\n' +
     'ده لينك التطبيق:\n' +
     coachInviteLink() + '\n' +
-    'افتح اللينك واختار «دخول المدرب»، وبعدين «حساب مدرب جديد».\n' +
-    'اعمل حسابك بإيميلك وكلمة سر من اختيارك، واكتب اسمك ورقم واتسابك.\n' +
+    'وكود الدعوة بتاعك:\n' +
+    normalizeCoachInviteCode(code) + '\n' +
+    'افتح اللينك واختار «دخول المدرب»، وبعدين «حساب مدرب جديد»، وحط الكود واسمك ورقم واتسابك وإيميلك واسم مستخدم وكلمة سر من اختيارك.\n' +
+    'الإيميل للتأكيد واستعادة الحساب بس، والدخول باسم المستخدم وكلمة السر، ومفيش إيميل تأكيد هيتبعت. الكود بيشتغل مرة واحدة وصلاحيته 7 أيام.\n' +
     'حسابك وجهازك الأول هيستنوا موافقة الماستر، وبعد الموافقة تقدر تدخل لوحتك. كل مدرب له حساب واحد وجهاز واحد، وأي جهاز إضافي لازم موافقة الماستر.';
 }
 function egyptianWhatsApp(raw){
@@ -1737,30 +1870,99 @@ function egyptianWhatsApp(raw){
 function masterCoachInviteHtml(){
   const d = REAL.masterInviteDraft || {};
   const link = coachInviteLink();
+  const inv = REAL.masterInviteCode;
+  const busy = !!REAL.masterInviteBusy;
   return '<section class="card hero masterInvite" style="margin-bottom:12px">' +
     '<h2 style="margin-bottom:6px">ابعت دعوة لمدرب</h2>' +
-    '<p class="sub">ابعت له لينك التطبيق واتساب أو انسخ اللينك/الرسالة وابعتها بنفسك. هو هيعمل حسابه بإيميله وكلمة سره، وانت توافق على حسابه وجهازه الأول من هنا. الاسم ورقم الواتساب اختياريين للنسخ، والرقم مطلوب بس للإرسال المباشر واتساب.</p>' +
+    '<p class="sub">اعمل كود دعوة مرة واحدة وابعت اللينك والكود واتساب. المدرب هيسجل بالكود واسم مستخدم وكلمة سر، والإيميل للتأكيد واستعادة الحساب بس ومفيش إيميل هيتبعت. لو كتبت رقم واتساب، الكود هيتربط بيه ولازم يسجل بنفس الرقم. الاسم والرقم اختياريين.</p>' +
     (REAL.masterInviteError ? '<div class="errBox" role="alert" style="margin:12px 0 0">' + esc(REAL.masterInviteError) + '</div>' : '') +
     '<div class="row" style="margin-top:14px;align-items:end">' +
       '<div class="field masterInviteField"><label class="f" for="masterInviteName">اسم المدرب (اختياري)</label>' +
       '<input class="inp" id="masterInviteName" type="text" placeholder="مثال: كابتن أحمد" value="' + esc(d.name || '') + '" autocomplete="name" ' + AIn('realMasterInviteInput','name') + '></div>' +
-      '<div class="field masterInviteField"><label class="f" for="masterInviteWhats">رقم واتساب المدرب (اختياري)</label>' +
+      '<div class="field masterInviteField"><label class="f" for="masterInviteWhats">رقم واتساب المدرب (اختياري — بيربط الكود بيه)</label>' +
       '<input class="inp" id="masterInviteWhats" type="tel" inputmode="tel" placeholder="0100…" value="' + esc(d.whatsapp || '') + '" autocomplete="tel" ' + AIn('realMasterInviteInput','whatsapp') + '></div>' +
     '</div>' +
-    '<span class="small" style="display:block;margin-top:12px">لينك التطبيق لوحده:</span>' +
-    '<span class="tag c inviteCodeBig" dir="ltr" style="margin-top:4px">' + esc(link) + '</span>' +
     '<div class="row" style="margin-top:12px">' +
-      '<button type="button" class="btn wa" ' + A('realMasterInviteWhatsApp') + '>ابعت الدعوة واتساب</button>' +
-      '<button type="button" class="btn" ' + A('realMasterInviteCopy','link') + '>انسخ لينك التطبيق</button>' +
-      '<button type="button" class="btn" ' + A('realMasterInviteCopy','message') + '>انسخ رسالة الدعوة</button>' +
-    '</div></section>';
+      '<button type="button" class="btn pri" ' + (busy ? 'disabled ' : '') + A('realMasterCreateInvite') + '>' +
+      (busy ? 'جاري إنشاء الكود…' : 'اعمل كود دعوة') + '</button>' +
+    '</div>' +
+    (inv
+      ? '<div class="okBox" style="margin-top:14px"><h3 style="margin:0 0 6px">كود الدعوة جاهز ✓</h3>' +
+        '<p class="small" style="color:#d1fae5;margin:0 0 10px">بيشتغل مرة واحدة وصلاحيته لحد ' + esc(fmtDateTime(inv.expiresAt)) + '.' +
+        (inv.whatsapp ? ' مربوط برقم الواتساب اللي كتبته، ولازم المدرب يسجل بنفس الرقم.' : ' مش مربوط برقم، فأي مدرب معاه الكود يقدر يستخدمه مرة واحدة.') +
+        ' ابعته دلوقتي — الكود ظاهر هنا بس ومش هيظهر تاني.</p>' +
+        '<span class="small" style="display:block">لينك التطبيق لوحده:</span>' +
+        '<span class="tag c inviteCodeBig" dir="ltr" style="margin:4px 0 10px">' + esc(link) + '</span>' +
+        '<span class="small" style="display:block">كود الدعوة لوحده:</span>' +
+        '<span class="tag c inviteCodeBig" dir="ltr" style="margin:4px 0 10px">' + esc(inv.code) + '</span>' +
+        '<div class="row">' +
+          '<button type="button" class="btn wa" ' + A('realMasterInviteWhatsApp') + '>ابعت الدعوة واتساب</button>' +
+          '<button type="button" class="btn" ' + A('realMasterInviteCopy','code') + '>انسخ الكود</button>' +
+          '<button type="button" class="btn" ' + A('realMasterInviteCopy','link') + '>انسخ لينك التطبيق</button>' +
+          '<button type="button" class="btn" ' + A('realMasterInviteCopy','message') + '>انسخ رسالة الدعوة</button>' +
+          '<button type="button" class="btn ghost" ' + A('realMasterDismissInvite') + '>خلاص، بعتها — اخفي الكود</button>' +
+        '</div></div>'
+      : '<span class="small" style="display:block;margin-top:12px">لينك التطبيق لوحده:</span>' +
+        '<span class="tag c inviteCodeBig" dir="ltr" style="margin-top:4px">' + esc(link) + '</span>' +
+        '<div class="row" style="margin-top:12px">' +
+          '<button type="button" class="btn" ' + A('realMasterInviteCopy','link') + '>انسخ لينك التطبيق</button>' +
+        '</div>') +
+    '</section>';
+}
+async function createMasterCoachInvite(){
+  const d = captureMasterInviteDraft();
+  const name = String(d.name || '').trim();
+  const phone = egyptianWhatsApp(d.whatsapp);
+  if(name && name.length < 2){
+    REAL.masterInviteError = 'اسم المدرب قصير — اكتبه كامل أو سيبه فاضي.';
+    render(); return;
+  }
+  if(!phone.ok){
+    REAL.masterInviteError = 'رقم الواتساب ده مش رقم موبايل مصري صح — اكتبه بصيغة 0100… أو +20100… أو سيبه فاضي لو مش عايز تربط الكود برقم.';
+    render();
+    const inp = document.getElementById('masterInviteWhats');
+    if(inp) inp.focus();
+    return;
+  }
+  REAL.masterInviteBusy = true;
+  REAL.masterInviteError = '';
+  render();
+  try{
+    const {data, error} = await REAL.sb.rpc('create_coach_invite', {
+      p_coach_name: name || null,
+      p_whatsapp: phone.empty ? null : '+' + phone.digits
+    });
+    if(error) throw error;
+    const row = Array.isArray(data) ? data[0] : data;
+    if(!row || !row.code) throw {code:'COACH_INVITE_FAILED', message:'الكود ما اتعملش — جرب تاني.'};
+    REAL.masterInviteCode = {
+      id: row.invite_id || null,
+      code: normalizeCoachInviteCode(row.code),
+      expiresAt: row.expires_at || '',
+      name,
+      whatsapp: phone.empty ? '' : '+' + phone.digits
+    };
+    REAL.masterInviteBusy = false;
+    render();
+    toast('اتعمل كود دعوة المدرب ✓ ابعته واتساب من الكارت اللي تحت');
+  }catch(err){
+    REAL.masterInviteBusy = false;
+    REAL.masterInviteError = errAr(err, 'coach');
+    render();
+    toast(REAL.masterInviteError);
+  }
 }
 function sendMasterCoachInviteWhatsApp(){
   const d = captureMasterInviteDraft();
-  const phone = egyptianWhatsApp(d.whatsapp);
+  const inv = REAL.masterInviteCode;
+  if(!inv){
+    REAL.masterInviteError = 'اعمل كود دعوة الأول وبعدين ابعته واتساب.';
+    render(); toast(REAL.masterInviteError); return;
+  }
+  const phone = egyptianWhatsApp(d.whatsapp || inv.whatsapp);
   if(phone.empty || !phone.ok){
     REAL.masterInviteError = phone.empty
-      ? 'اكتب رقم واتساب المدرب الأول عشان تبعت الدعوة واتساب، أو انسخ اللينك/الرسالة وابعتها بنفسك.'
+      ? 'اكتب رقم واتساب المدرب الأول عشان تبعت الدعوة واتساب، أو انسخ الكود/الرسالة وابعتها بنفسك.'
       : 'رقم الواتساب ده مش رقم موبايل مصري صح — اكتبه بصيغة 0100… أو +20100… وبعدين ابعت الدعوة.';
     render();
     const inp = document.getElementById('masterInviteWhats');
@@ -1769,17 +1971,17 @@ function sendMasterCoachInviteWhatsApp(){
     return;
   }
   REAL.masterInviteError = '';
-  const href = waHref(phone.digits, coachInviteMessage(d.name));
+  const href = waHref(phone.digits, coachInviteMessage(d.name || inv.name, inv.code));
   const opened = window.open(href, '_blank', 'noopener');
   if(!opened) window.location.href = href;
-  toast('فتحنا واتساب برسالة الدعوة ✓ راجعها ودوس إرسال');
+  toast('فتحنا واتساب برسالة الدعوة والكود ✓ راجعها ودوس إرسال');
 }
 function masterCredSuccessHtml(){
   const c = REAL.masterCredSuccess;
   if(!c) return '';
   const msg = 'أهلًا كابتن ' + c.name + '، دي كلمة سر مؤقتة جديدة لحساب المدرب على GYMK Coach:\n' +
     appBase() + '\nكلمة السر المؤقتة:\n' + c.tempPassword +
-    '\nادخل بإيميلك وكلمة السر المؤقتة، وأول دخول هتغيّرها. حسابك وجهازك المعتمد زي ما هما.';
+    '\nادخل باسم المستخدم أو إيميلك وكلمة السر المؤقتة، وأول دخول هتغيّرها. حسابك وجهازك المعتمد زي ما هما.';
   return '<div class="okBox credSuccess" style="margin-bottom:14px">' +
     '<h3 style="margin:0 0 6px">كلمة سر مؤقتة جديدة للمدرب ' + esc(c.name) + ' ✓</h3>' +
     '<p class="small" style="color:#d1fae5;margin:0 0 10px">ابعتها للمدرب دلوقتي — ظاهرة هنا بس ومش بتتخزن على جهازك، وأول دخول بيها هيطلب منه يغيّرها.</p>' +
@@ -1802,7 +2004,8 @@ function masterCoachCardHtml(c){
   let h = '<article class="card" style="margin-bottom:12px"><div class="row">' +
     '<div class="avatar">' + initials(c.display_name) + '</div>' +
     '<div style="flex:1;min-width:160px"><h3 style="margin:0">' + esc(c.display_name) + '</h3>' +
-    '<span class="small">' + (c.email ? '<span dir="ltr">' + esc(c.email) + '</span>' : 'الإيميل مش ظاهر') +
+    '<span class="small">' + (c.username ? 'اسم المستخدم: <span dir="ltr">' + esc(c.username) + '</span> • ' : '') +
+    (c.email ? '<span dir="ltr">' + esc(c.email) + '</span>' : 'الإيميل مش ظاهر') +
     (c.whatsapp_e164 ? ' • واتساب: <span dir="ltr">' + esc(c.whatsapp_e164) + '</span>' : ' • مفيش واتساب') +
     '</span></div>' + coachStatusTag(c) +
     (c.possible_duplicate_whatsapp ? '<span class="tag r">رقم واتساب مكرر — راجع الحسابين</span>' : '') +
@@ -2463,11 +2666,17 @@ Object.assign(ACTIONS, {
     REAL.masterInviteDraft = d;
     if(field === 'whatsapp') REAL.masterInviteError = '';
   },
+  realMasterCreateInvite: () => createMasterCoachInvite(),
+  realMasterDismissInvite: () => { REAL.masterInviteCode = null; render(); toast('اتخفى كود الدعوة من الشاشة ✓'); },
   realMasterInviteWhatsApp: () => sendMasterCoachInviteWhatsApp(),
   realMasterInviteCopy: (el, part) => {
     const d = captureMasterInviteDraft();
+    const inv = REAL.masterInviteCode;
     if(part === 'link') copyText(coachInviteLink(), 'اتنسخ لينك التطبيق ✓ ابعته للمدرب');
-    else copyText(coachInviteMessage(d.name), 'اتنسخت رسالة دعوة المدرب كاملة ✓ الصقها وابعتها له');
+    else if(!inv) toast('اعمل كود دعوة الأول وبعدين انسخه');
+    else if(part === 'code') copyText(inv.code, 'اتنسخ كود الدعوة ✓ ابعته للمدرب');
+    else copyText(coachInviteMessage(d.name || inv.name, inv.code),
+      'اتنسخت رسالة دعوة المدرب كاملة ✓ الصقها وابعتها له');
   },
   realMasterApproveCoach: (el, id) => approveCoachAccount(id),
   realMasterRejectCoach: (el, id) => rejectCoachAccount(id),
@@ -2498,7 +2707,7 @@ Object.assign(ACTIONS, {
     if(part === 'temp') copyText(c.tempPassword, 'اتنسخت كلمة السر المؤقتة للمدرب ✓');
     else copyText('أهلًا كابتن ' + c.name + '، دي كلمة سر مؤقتة جديدة لحساب المدرب على GYMK Coach:\n' +
       appBase() + '\nكلمة السر المؤقتة:\n' + c.tempPassword +
-      '\nادخل بإيميلك وكلمة السر المؤقتة، وأول دخول هتغيّرها.',
+      '\nادخل باسم المستخدم أو إيميلك وكلمة السر المؤقتة، وأول دخول هتغيّرها.',
       'اتنسخت رسالة الواتساب للمدرب ✓');
   },
   realMasterDismissCred: () => { REAL.masterCredSuccess = null; render(); toast('اتخفت كلمة السر المؤقتة من الشاشة ✓'); },
@@ -2568,6 +2777,10 @@ Object.assign(ACTIONS, {
 document.addEventListener('keydown', function(e){
   if(e.key !== 'Enter') return;
   if(e.target && e.target.id === 'realEmail' && REAL.authMode === 'magic'){ e.preventDefault(); signInEmail(); }
+  if(e.target && ['coachInviteCode','coachUsername','realLoginId'].includes(e.target.id)){
+    e.preventDefault();
+    if(REAL.authMode === 'signup') signUpPassword(); else signInPassword();
+  }
   if(e.target && (e.target.id === 'realPassword' || e.target.id === 'realPassword2')){
     e.preventDefault();
     if(REAL.authMode === 'signup') signUpPassword(); else signInPassword();
@@ -2598,6 +2811,8 @@ S.account = null; S.selTrainee = null; S.aiTrainee = null;
 S.coachProfile = {name:'', contact:'', whatsapp:''};
 window.__GYMK_REAL_READY__ = true;
 window.GYMK_CRED = {normalizeUsername, usernameError, internalEmail, isInternalEmail,
+  normalizeCoachInviteCode, coachInviteCodeError, coachLoginIdentifier,
+  coachInviteLink, coachInviteMessage, egyptianWhatsApp,
   generateTempPassword, passwordStrength, deviceGateState, coachGateState,
   isMasterProfile, isCoachLikeProfile, roleLabelAr, masterPendingCounts,
   credMessage, errAr, deviceId: REAL.deviceId, deviceLabel: REAL.deviceLabel};
