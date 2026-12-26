@@ -37,7 +37,10 @@ const REAL = {
   masterCoaches:[], masterError:'', masterResetFor:null, masterResetDraft:{},
   masterLimitDraft:{}, masterCredSuccess:null,
   masterInviteDraft:{name:'', whatsapp:''}, masterInviteError:'',
-  masterInviteCode:null, masterInviteBusy:false
+  masterInviteCode:null, masterInviteBusy:false,
+  dashboardSearch:'', dashboardData:{logs:[],checkins:[],programmes:[],nutrition:[],links:[]},
+  subscriptions:[], subscriptionsReady:false, subscriptionsError:'',
+  masterSubSummary:[], subDrafts:{}, subOpenFor:null, subBusy:'', lockInfo:null
 };
 REAL.authRole = REAL.inviteToken ? 'trainee' : 'coach';
 
@@ -296,6 +299,170 @@ function masterPendingCounts(coaches){
     pendingDevices: list.reduce((n,c) => n + ((c.devices || []).filter(d => d.status === 'pending').length), 0),
     coaches: list.filter(c => c.role === 'coach').length
   };
+}
+/* ---------- subscriptions: pure date/state helpers ---------- */
+function subDateKey(value){
+  if(!value) return '';
+  if(typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value)) return value.slice(0, 10);
+  const d = value instanceof Date ? value : new Date(value);
+  if(isNaN(d.getTime())) return '';
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' +
+    String(d.getDate()).padStart(2, '0');
+}
+function subParseDate(value){
+  const key = subDateKey(value);
+  if(!key) return null;
+  const p = key.split('-').map(Number);
+  const d = new Date(p[0], p[1] - 1, p[2], 12, 0, 0, 0);
+  return subDateKey(d) === key ? d : null;
+}
+function subAddDays(value, days){
+  const d = subParseDate(value);
+  if(!d || !isFinite(Number(days))) return '';
+  d.setDate(d.getDate() + Math.trunc(Number(days)));
+  return subDateKey(d);
+}
+function subDiffDays(from, to){
+  const a = subParseDate(from), b = subParseDate(to);
+  if(!a || !b) return null;
+  return Math.round((b - a) / 864e5);
+}
+function subPeriod(startsOn, durationDays){
+  const start = subDateKey(startsOn);
+  const days = Math.trunc(Number(durationDays));
+  if(!subParseDate(start) || !isFinite(days) || days < 1 || days > 3650) return null;
+  return {starts_on:start, ends_on:subAddDays(start, days - 1), duration_days:days};
+}
+function subInfo(sub, now){
+  if(!sub) return {state:'none', label:'لسه مفيش اشتراك محدد', remaining:null,
+    elapsed:null, total:null, progress:0, startsOn:'', endsOn:'', urgent:false, soon:false};
+  const today = subDateKey(now || new Date());
+  const startsOn = subDateKey(sub.starts_on), endsOn = subDateKey(sub.ends_on);
+  const total = Number(sub.duration_days) || ((subDiffDays(startsOn, endsOn) || 0) + 1);
+  if(sub.status === 'closed'){
+    return {state:'expired', label:'الاشتراك منتهي', remaining:0,
+      elapsed:total, total, progress:100, startsOn, endsOn,
+      expiredDays:Math.max(1, Math.abs((subDiffDays(today, endsOn) || 0) + 1)),
+      urgent:true, soon:false};
+  }
+  if(sub.status === 'paused'){
+    const pausedAt = subDateKey(sub.paused_at) || today;
+    const remaining = Math.max(0, (subDiffDays(pausedAt, endsOn) || 0) + 1);
+    return {state:'paused', label:'موقوف مؤقتًا', remaining, elapsed:Math.max(0, total - remaining),
+      total, progress:total ? Math.min(100, Math.round(100 * (total - remaining) / total)) : 0,
+      startsOn, endsOn, urgent:false, soon:false};
+  }
+  const untilStart = subDiffDays(today, startsOn);
+  const remaining = (subDiffDays(today, endsOn) || 0) + 1;
+  if(untilStart > 0) return {state:'upcoming', label:'لسه هيبدأ', remaining:total,
+    elapsed:0, total, progress:0, startsOn, endsOn, untilStart, urgent:false, soon:untilStart <= 7};
+  if(remaining <= 0) return {state:'expired', label:'الاشتراك منتهي', remaining:0,
+    elapsed:total, total, progress:100, startsOn, endsOn,
+    expiredDays:Math.abs(remaining) + 1, urgent:true, soon:false};
+  const soon = remaining <= 7;
+  return {state:soon ? 'expiring' : 'active',
+    label:soon ? 'قرب ينتهي' : 'اشتراك نشط', remaining,
+    elapsed:Math.max(0, total - remaining), total,
+    progress:total ? Math.min(100, Math.round(100 * (total - remaining) / total)) : 0,
+    startsOn, endsOn, urgent:remaining <= 3, soon};
+}
+function subRenewal(sub, addDays, mode, now){
+  const days = Math.trunc(Number(addDays));
+  if(!isFinite(days) || days < 1 || days > 3650) return null;
+  const today = subDateKey(now || new Date());
+  if(mode === 'today' || !sub) return subPeriod(today, days);
+  const info = subInfo(sub, now);
+  if(info.state === 'paused'){
+    const ends = subAddDays(sub.ends_on, days);
+    return {starts_on:subDateKey(sub.starts_on), ends_on:ends,
+      duration_days:(subDiffDays(sub.starts_on, ends) || 0) + 1, status:'paused',
+      paused_at:subDateKey(sub.paused_at)};
+  }
+  if(info.state === 'expired') return subPeriod(today, days);
+  const ends = subAddDays(sub.ends_on, days);
+  return {starts_on:subDateKey(sub.starts_on), ends_on:ends,
+    duration_days:(subDiffDays(sub.starts_on, ends) || 0) + 1, status:'active', paused_at:null};
+}
+function subPausePeriod(sub, now){
+  if(!sub || sub.status === 'paused') return null;
+  const today = subDateKey(now || new Date());
+  if(subInfo(sub, now).state === 'expired') return null;
+  return {status:'paused', paused_at:today < subDateKey(sub.starts_on) ? subDateKey(sub.starts_on) : today};
+}
+function subResumePeriod(sub, now){
+  if(!sub || sub.status !== 'paused') return null;
+  const today = subDateKey(now || new Date());
+  const pausedDays = Math.max(0, subDiffDays(sub.paused_at, today) || 0);
+  const starts = subAddDays(sub.starts_on, pausedDays);
+  const ends = subAddDays(sub.ends_on, pausedDays);
+  return {starts_on:starts, ends_on:ends,
+    duration_days:(subDiffDays(starts, ends) || 0) + 1,
+    status:'active', paused_at:null, pausedDays};
+}
+function fmtSubDate(value){
+  const d = subParseDate(value);
+  return d ? d.toLocaleDateString('ar-EG', {day:'numeric', month:'long', year:'numeric'}) : '—';
+}
+function currentSubscription(subjectType, subjectId){
+  const rows = (REAL.subscriptions || []).filter(s =>
+    s.subject_type === subjectType && s.subject_id === subjectId);
+  if(!rows.length) return null;
+  return rows.slice().sort((a, b) => {
+    const openA = a.status === 'active' || a.status === 'paused' ? 0 : 1;
+    const openB = b.status === 'active' || b.status === 'paused' ? 0 : 1;
+    if(openA !== openB) return openA - openB;
+    return String(b.ends_on || '').localeCompare(String(a.ends_on || '')) ||
+      String(b.created_at || '').localeCompare(String(a.created_at || ''));
+  })[0];
+}
+function subscriptionMissingTable(err){
+  const text = [err && err.code, err && err.message, err && err.details, err && err.hint]
+    .join(' ').toLowerCase();
+  return text.indexOf('42p01') >= 0 || text.indexOf('pgrst205') >= 0 ||
+    text.indexOf('subscriptions') >= 0 &&
+      (text.indexOf('does not exist') >= 0 || text.indexOf('not found') >= 0 ||
+       text.indexOf('schema cache') >= 0 || text.indexOf('could not find') >= 0);
+}
+async function loadSubscriptions(){
+  REAL.subscriptions = []; REAL.subscriptionsReady = false;
+  REAL.subscriptionsError = ''; REAL.masterSubSummary = []; REAL.lockInfo = null;
+  if(!REAL.sb || !REAL.profile) return;
+  try{
+    const res = await REAL.sb.from('subscriptions').select('*')
+      .order('ends_on', {ascending:false});
+    if(res.error) throw res.error;
+    REAL.subscriptions = res.data || [];
+    REAL.subscriptionsReady = true;
+    try{
+      const lock = await REAL.sb.rpc('subscription_lock_info');
+      if(!lock.error) REAL.lockInfo = lock.data || null;
+    }catch(e){ REAL.lockInfo = null; }
+  }catch(err){
+    REAL.subscriptionsReady = false;
+    REAL.subscriptionsError = subscriptionMissingTable(err)
+      ? 'الاشتراكات لسه محتاجة تفعيل قاعدة البيانات عند الرفع — الشكل والتنبيهات جاهزين محليًا، ومفيش حفظ هيتم قبل تشغيل subscriptions.sql.'
+      : 'الاشتراكات ما اتحمّلتش دلوقتي، وباقي التطبيق شغال عادي. حدّث البيانات وجرب تاني.';
+    return;
+  }
+  if(isMasterProfile(REAL.profile)){
+    try{
+      const res = await REAL.sb.rpc('master_trainee_subscription_summary');
+      if(!res.error) REAL.masterSubSummary = res.data || [];
+    }catch(e){ REAL.masterSubSummary = []; }
+  }
+}
+function ownSubscriptionLock(){
+  if(!REAL.profile || isMasterProfile(REAL.profile)) return null;
+  const type = REAL.profile.role === 'coach' ? 'coach' : 'trainee';
+  const sub = (REAL.lockInfo && REAL.lockInfo.subscription) ||
+    currentSubscription(type, REAL.profile.id);
+  if(!sub) return null;
+  const info = subInfo(sub);
+  const locked = REAL.lockInfo && typeof REAL.lockInfo.locked === 'boolean'
+    ? REAL.lockInfo.locked
+    : ['expired','paused','upcoming'].includes(info.state);
+  return locked ? {sub, info, managerName:REAL.lockInfo && REAL.lockInfo.manager_name,
+    managerWhatsapp:REAL.lockInfo && REAL.lockInfo.manager_whatsapp} : null;
 }
 function credMessage(opts){
   const o = opts || {};
@@ -603,6 +770,37 @@ function gateScreenHtml(){
       '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realForcePassword') + '>احفظ كلمة السر الجديدة وكمّل</button>' +
       '<button class="btn ghost" style="width:100%;margin-top:8px" ' + A('realLogout') + '>تسجيل خروج</button>' +
       '</section></div>';
+  }
+  if(REAL.gate === 'subscriptionLocked'){
+    const lock = ownSubscriptionLock() || {};
+    const info = lock.info || {};
+    const isCoach = REAL.profile && REAL.profile.role === 'coach';
+    const title = info.state === 'paused' ? 'اشتراكك موقوف مؤقتًا'
+      : info.state === 'upcoming' ? 'اشتراكك لسه ما بدأش'
+      : 'اشتراكك انتهى';
+    const managerLabel = isCoach ? 'الماستر' : 'الكوتش';
+    const managerName = lock.managerName || managerLabel;
+    const dateText = info.state === 'upcoming'
+      ? 'اشتراكك هيبدأ في ' + fmtSubDate(info.startsOn) + ' وينتهي في ' + fmtSubDate(info.endsOn) + '.'
+      : info.state === 'paused'
+        ? 'الاشتراك موقوف وفاضل له ' + info.remaining + ' يوم محفوظة، وتاريخ النهاية هيترحّل لما يتفعّل تاني.'
+        : 'اشتراكك انتهى في ' + fmtSubDate(info.endsOn) + '، وكان آخر يوم نشط هو تاريخ النهاية نفسه.';
+    const msg = isCoach
+      ? 'أهلًا، اشتراكي كمدرب على GYMK Coach انتهى وعايز أجدد.'
+      : 'أهلًا كابتن، اشتراكي على GYMK Coach انتهى وعايز أجدد.';
+    return head + '<h1>' + title + '</h1>' +
+      '<p class="sub" style="max-width:560px;margin:0 auto">أهلًا يا ' + name + ' — ' + dateText +
+      ' الحساب مقفول دلوقتي عن ' + (isCoach ? 'لوحة المدرب وبيانات متدربينك والبرامج والتمارين الخاصة' : 'برنامجك والفيديوهات والتسجيل وبياناتك التدريبية') +
+      '، وبياناتك محفوظة. التجديد يدوي مع ' + managerLabel + ' (' + esc(managerName) + ') بعد الاتفاق/الدفع خارج التطبيق، وأول ما يتجدد الحساب هيفتح على طول.</p></section>' +
+      '<section class="card authForm" style="margin-top:14px;text-align:center">' +
+      '<p class="sub">حسابك: <b>' + esc(REAL.profile ? REAL.profile.display_name : '') + '</b>' +
+      (REAL.profile && REAL.profile.username ? ' • اسم المستخدم: <span dir="ltr">' + esc(REAL.profile.username) + '</span>' : '') + '</p>' +
+      '<div class="row" style="justify-content:center;margin-top:16px">' +
+      (waNum(lock.managerWhatsapp)
+        ? waBtn(lock.managerWhatsapp, msg, 'جدّد مع ' + managerLabel + ' واتساب')
+        : '<span class="small">كلّم ' + managerLabel + ' للتجديد، وبعد ما يجدد دوس تحديث.</span>') +
+      '<button class="btn pri" ' + (REAL.busy ? 'disabled ' : '') + A('realGateRefresh') + '>جدّدت — حدّث وافتح حسابي</button>' +
+      '<button class="btn ghost" ' + A('realLogout') + '>تسجيل خروج</button></div>' + foot;
   }
   const map = {
     coachPending: ['حسابك مستني موافقة الماستر', 'طلب حساب المدرب وصل ✓ وجهازك الحالي (' + esc(REAL.deviceLabel) + ') اتسجل مع الطلب. لوحة المدرب والمتدربين والبرامج مش هتظهر غير لما الماستر يوافق على حسابك وجهازك الأول. كل مدرب له حساب واحد وجهاز واحد افتراضيًا.'],
@@ -1060,7 +1258,12 @@ function mapTrainee(profile, progRow, logs, nutritionRow, notes, checkins){
     aiEdit: null,
     nutrition: nutritionRow ? Object.assign({}, nutritionRow.plan, {sent:true, approved:true}) : null,
     nutriAdh: checkins && checkins.length && checkins[0].nutrition_adherence != null ? checkins[0].nutrition_adherence : 0,
-    weightLog: (checkins || []).filter(c => c.weight_kg).map(c => Number(c.weight_kg))
+    weightLog: (checkins || []).filter(c => c.weight_kg).map(c => Number(c.weight_kg)),
+    createdAt: profile.created_at || null,
+    programmePublishedAt: progRow ? (progRow.published_at || progRow.created_at || null) : null,
+    nutritionPublishedAt: nutritionRow ? (nutritionRow.published_at || nutritionRow.created_at || null) : null,
+    rawLogs: (logs || []).slice(),
+    rawCheckins: (checkins || []).slice()
   };
   if(progRow){ REAL.programmeIdByTrainee[t.id] = progRow.id; REAL.versionByTrainee[t.id] = progRow.version || 1; }
   return t;
@@ -1108,6 +1311,7 @@ async function loadCoachData(){
       REAL.devicesError = errAr(err);
     }
   }
+  REAL.dashboardData = {logs, checkins, programmes, nutrition, links: links.data || []};
   await loadCustomExercises();
   trainees = profiles.map(p => mapTrainee(p,
     programmes.find(x => x.trainee_id === p.id),
@@ -1122,6 +1326,7 @@ async function loadCoachData(){
   S.account = {role:'coach', profileRole: REAL.profile.role, isMaster: isMasterProfile(REAL.profile),
     name: REAL.profile.display_name, contact: REAL.profile.whatsapp_e164 || ''};
   if(isMasterProfile(REAL.profile)) await loadMasterCoaches();
+  await loadSubscriptions();
   S.mode = 'coach'; if(S.screen === 'trainee' && !S.selTrainee) S.screen = 'dash';
   if(!S.selTrainee || !trainees.find(t => t.id === S.selTrainee)) S.selTrainee = trainees.length ? trainees[0].id : null;
   S.aiTrainee = S.selTrainee;
@@ -1145,6 +1350,8 @@ async function loadTraineeData(){
     REAL.sb.from('check_ins').select('*').eq('trainee_id', me).order('created_at', {ascending:false}).limit(50)
   ]);
   [pg, lg, nu, ck].forEach(r => { if(r.error) throw r.error; });
+  REAL.dashboardData = {logs: lg.data || [], checkins: ck.data || [], programmes: pg.data || [], nutrition: nu.data || [], links: links.data || []};
+  await loadSubscriptions();
   await loadCustomExercises();
   const self = mapTrainee(REAL.profile, (pg.data || [])[0], lg.data || [], (nu.data || [])[0], [], ck.data || []);
   trainees = [self];
@@ -1231,6 +1438,10 @@ async function loadAccount(force){
       }
       const state = await registerDeviceGate();
       if(state !== 'approved'){ render(); return; }
+      await loadSubscriptions();
+      if(ownSubscriptionLock()){
+        REAL.gate = 'subscriptionLocked'; S.account = null; trainees = []; render(); return;
+      }
       // Legacy invite link opened by an already-issued trainee account:
       // redeeming only links this existing account, it creates nothing.
       if(REAL.inviteToken) await redeemInvite(REAL.inviteToken);
@@ -1241,6 +1452,10 @@ async function loadAccount(force){
     S.account = null;
     const coachState = await registerDeviceGate();
     if(coachState !== 'approved'){ render(); return; }
+    await loadSubscriptions();
+    if(ownSubscriptionLock()){
+      REAL.gate = 'subscriptionLocked'; S.account = null; trainees = []; render(); return;
+    }
     if(REAL.inviteToken){
       REAL.inviteConflict = true;
       savePendingInvite({token: REAL.inviteToken, role:'trainee'});
@@ -1266,6 +1481,8 @@ async function logout(){
   REAL.resetFor = null; REAL.resetDraft = {};
   REAL.masterCoaches = []; REAL.masterError = ''; REAL.masterResetFor = null;
   REAL.masterResetDraft = {}; REAL.masterLimitDraft = {}; REAL.masterCredSuccess = null;
+  REAL.subscriptions = []; REAL.subscriptionsReady = false; REAL.subscriptionsError = '';
+  REAL.masterSubSummary = []; REAL.subDrafts = {}; REAL.subOpenFor = null; REAL.subBusy = ''; REAL.lockInfo = null;
   S.customExercises = []; S.customSetupNeeded = false; S.customLoadError = ''; REAL.customSignedUrls = {}; REAL.customDraft = null;
   REAL.inviteConflict = false; REAL.passwordMsg = ''; REAL.passwordError = '';
   REAL.authDraft = {username: (REAL.authDraft && REAL.authDraft.username) || ''};
@@ -1779,10 +1996,23 @@ function pendingDevicesHtml(){
     }).join('') + '</section>';
 }
 tCard = function(t){
+  const alert = typeof traineeAlertInfo === 'function' ? traineeAlertInfo(t.id) : null;
+  const irregularity = alert ? alert.irregularity : dashIrregularity(t);
+  const subState = alert ? alert.subscription : subInfo(currentSubscription('trainee', t.id));
   return '<article class="card tCard"><div class="row"><div class="avatar">' + initials(t.name) + '</div>' +
-    '<div style="flex:1;min-width:140px"><h3 style="margin:0">' + esc(t.name) + '</h3><span class="small">' +
+    '<div style="flex:1;min-width:140px"><h3 style="margin:0">' +
+    redDotHtml(alert ? alert.count : 0,
+      irregularity.irregular ? 'غير منتظم: ' + irregularity.reasons.join(' • ') : subState.label, true) +
+    esc(t.name) + '</h3><span class="small">' +
     esc(t.goal) + ' • ' + esc(t.level) + ' • ' + t.days + ' أيام/أسبوع</span></div>' +
     (t.programSent === false ? '<span class="tag y">مستني البرنامج</span>' : adhTag(t.adherence)) + '</div>' +
+    (irregularity.irregular || irregularity.watch
+      ? '<div class="irregularNote' + (irregularity.irregular ? ' urgent' : '') + '">' +
+        redDotHtml(irregularity.irregular ? 1 : 0, irregularity.label, true) +
+        '<span><b>' + esc(irregularity.label) + ':</b> ' + esc(irregularity.reasons.join(' • ')) + '</span></div>' : '') +
+     '<div class="kv"><span>الاشتراك</span><b>' + esc(REAL.subscriptionsReady ? subState.label : 'لسه محتاج تفعيل قاعدة البيانات') +
+      (subState.remaining !== null && subState.state !== 'expired' && subState.state !== 'none'
+        ? ' • فاضل ' + subState.remaining + ' يوم' : '') + '</b></div>' +
     '<div style="margin:12px 0 4px" class="row"><span class="small" style="font-weight:800">الالتزام ' + t.adherence + '٪</span><span class="spacer"></span><span class="small">آخر تمرين: ' + esc(t.last) + '</span></div>' +
     '<div class="bar"><i style="width:' + t.adherence + '%"></i></div>' +
     '<div class="kv" style="margin-top:8px"><span>البرنامج الحالي</span><b>' +
@@ -1872,7 +2102,7 @@ function masterCoachInviteHtml(){
   const link = coachInviteLink();
   const inv = REAL.masterInviteCode;
   const busy = !!REAL.masterInviteBusy;
-  return '<section class="card hero masterInvite" style="margin-bottom:12px">' +
+  return '<section class="card hero masterInvite" id="master-invite" style="margin-bottom:12px">' +
     '<h2 style="margin-bottom:6px">ابعت دعوة لمدرب</h2>' +
     '<p class="sub">اعمل كود دعوة مرة واحدة وابعت اللينك والكود واتساب. المدرب هيسجل بالكود واسم مستخدم وكلمة سر، والإيميل للتأكيد واستعادة الحساب بس ومفيش إيميل هيتبعت. لو كتبت رقم واتساب، الكود هيتربط بيه ولازم يسجل بنفس الرقم. الاسم والرقم اختياريين.</p>' +
     (REAL.masterInviteError ? '<div class="errBox" role="alert" style="margin:12px 0 0">' + esc(REAL.masterInviteError) + '</div>' : '') +
@@ -2008,6 +2238,7 @@ function masterCoachCardHtml(c){
     (c.email ? '<span dir="ltr">' + esc(c.email) + '</span>' : 'الإيميل مش ظاهر') +
     (c.whatsapp_e164 ? ' • واتساب: <span dir="ltr">' + esc(c.whatsapp_e164) + '</span>' : ' • مفيش واتساب') +
     '</span></div>' + coachStatusTag(c) +
+    (c.role === 'coach' ? subStatusTag(subInfo(currentSubscription('coach', c.id))) : '') +
     (c.possible_duplicate_whatsapp ? '<span class="tag r">رقم واتساب مكرر — راجع الحسابين</span>' : '') +
     (c.must_change_password ? '<span class="tag y">لسه ما غيّرش كلمة السر المؤقتة</span>' : '') +
     '</div>' +
@@ -2065,7 +2296,8 @@ function masterCoachesHtml(){
   const pending = coaches.filter(c => c.role === 'coach' && c.coach_status === 'pending');
   const pendingDeviceCoaches = coaches.filter(c => c.role === 'coach' &&
     (c.devices || []).some(d => d.status === 'pending'));
-  return '<section class="card hero" style="margin-bottom:12px"><h1>إدارة المدربين</h1>' +
+  return dashFollowupEntryHtml('master') +
+    '<section class="card hero" style="margin-bottom:12px"><h1>إدارة المدربين</h1>' +
     '<p class="sub" style="max-width:720px;margin:0 auto">انت الماستر: كل مدرب له حساب واحد وجهاز واحد افتراضيًا. حساب المدرب الجديد وجهازه الأول ما يشتغلوش غير بموافقتك، وأي لاب أو موبايل إضافي لازم يرجع لك — توافق عليه كبديل للجهاز القديم أو كجهاز إضافي بحد أجهزة تختاره.</p>' +
     '<div class="row" style="justify-content:center;margin-top:14px">' +
     '<span class="tag y">طلبات حسابات: ' + counts.pendingCoaches + '</span>' +
@@ -2076,13 +2308,13 @@ function masterCoachesHtml(){
     masterCredSuccessHtml() +
     (REAL.masterError ? '<div class="errBox">' + esc(REAL.masterError) + '</div>' : '') +
     (REAL.adminError ? '<div class="errBox">' + esc(REAL.adminError) + '</div>' : '') +
-    secHead(1, 'طلبات حسابات المدربين', 'وافق على الحساب والجهاز الأول مع بعض، أو ارفض الطلب. المدرب ما يقدرش يوافق على نفسه.', 'master-pending') +
+    secHead(2, 'طلبات حسابات المدربين', 'وافق على الحساب والجهاز الأول مع بعض، أو ارفض الطلب. المدرب ما يقدرش يوافق على نفسه.', 'master-pending') +
     (pending.length ? pending.map(masterCoachCardHtml).join('')
       : '<section class="card"><p class="sub" style="margin:0">مفيش طلبات حسابات مدربين مستنية دلوقتي.</p></section>') +
-    secHead(2, 'طلبات أجهزة المدربين', 'جهاز جديد من مدرب معتمد: وافق كبديل فيتلغي القديم، أو كإضافي فيزيد حد أجهزته بموافقتك.', 'master-devices') +
+    secHead(3, 'طلبات أجهزة المدربين', 'جهاز جديد من مدرب معتمد: وافق كبديل فيتلغي القديم، أو كإضافي فيزيد حد أجهزته بموافقتك.', 'master-devices') +
     (pendingDeviceCoaches.length ? pendingDeviceCoaches.map(masterCoachCardHtml).join('')
       : '<section class="card"><p class="sub" style="margin:0">مفيش طلبات أجهزة مدربين مستنية دلوقتي.</p></section>') +
-    secHead(3, 'كل المدربين', 'الحالة والإيميل والواتساب وآخر دخول وعدد المتدربين والأجهزة وحد الأجهزة.', 'master-coaches') +
+    secHead(4, 'كل المدربين', 'الحالة والإيميل والواتساب وآخر دخول وعدد المتدربين والأجهزة وحد الأجهزة.', 'master-coaches') +
     (coaches.length ? coaches.map(masterCoachCardHtml).join('')
       : '<section class="card"><p class="sub" style="margin:0">لسه مفيش مدربين ظاهرين — حدّث القائمة بعد ما مدرب يعمل طلب حساب.</p></section>');
 }
@@ -2167,6 +2399,893 @@ async function resetCoachPasswordMaster(id){
     });
 }
 
+
+/* ---------- Glassy Dashboard: follow-up, KPIs and charts ----------
+   Every number below is derived only from rows already loaded for the
+   signed-in account (profiles/programmes/workout_logs/check_ins/
+   nutrition_plans/account_devices/master coach list). No sample numbers,
+   no new stored pipeline state and no extra backend queries. */
+function dashDate(value){
+  if(!value) return null;
+  const raw = String(value);
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? new Date(raw + 'T12:00:00') : new Date(raw);
+  return isNaN(d.getTime()) ? null : d;
+}
+function dashDayKey(value){
+  const d = dashDate(value);
+  if(!d) return '';
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' +
+    String(d.getDate()).padStart(2, '0');
+}
+function dashDaysAgo(value, now){
+  const d = dashDate(value);
+  if(!d) return null;
+  const a = new Date(d); a.setHours(12, 0, 0, 0);
+  const b = new Date(now || Date.now()); b.setHours(12, 0, 0, 0);
+  return Math.round((b - a) / 864e5);
+}
+function dashIsDayLog(log){ return String((log && log.exercise_key) || '').indexOf('__day__') === 0; }
+function dashLogsFor(trainee){
+  if(trainee && Array.isArray(trainee.rawLogs)) return trainee.rawLogs;
+  const id = trainee && trainee.id;
+  return ((REAL.dashboardData && REAL.dashboardData.logs) || []).filter(l => !id || l.trainee_id === id);
+}
+function dashCheckinsFor(trainee){
+  if(trainee && Array.isArray(trainee.rawCheckins)) return trainee.rawCheckins;
+  const id = trainee && trainee.id;
+  return ((REAL.dashboardData && REAL.dashboardData.checkins) || []).filter(c => !id || c.trainee_id === id);
+}
+function dashLatestDate(rows, fields){
+  let latest = null;
+  (rows || []).forEach(row => {
+    (fields || []).forEach(field => {
+      const d = dashDate(row && row[field]);
+      if(d && (!latest || d > latest)) latest = d;
+    });
+  });
+  return latest;
+}
+function dashWeightPoints(checkins){
+  return (checkins || [])
+    .filter(c => c && Number(c.weight_kg) > 0 && dashDate(c.created_at || c.log_date || c.date))
+    .map(c => ({date: dashDate(c.created_at || c.log_date || c.date), value: Number(c.weight_kg)}))
+    .sort((a, b) => a.date - b.date);
+}
+function dashWeightStalled(checkins, now){
+  const points = dashWeightPoints(checkins);
+  if(points.length < 3) return false;
+  const first = points[0], last = points[points.length - 1];
+  const spanDays = Math.round((last.date - first.date) / 864e5);
+  const recent = dashDaysAgo(last.date, now);
+  return spanDays >= 14 && recent !== null && recent <= 14 &&
+    Math.abs(last.value - first.value) < 0.3;
+}
+function dashIrregularity(t, now){
+  const at = now || Date.now();
+  if(!t || !t.programSent)
+    return {level:'nodata', irregular:false, watch:false, reasons:[],
+      label:'لسه ما بدأش / مفيش برنامج', logAge:null, checkinAge:null, maxGap:null};
+  const logs = dashLogsFor(t);
+  const completed = logs.filter(l => l.completed);
+  const latestCompleted = dashLatestDate(completed, ['log_date', 'created_at']);
+  const latestAny = dashLatestDate(logs, ['log_date', 'created_at']);
+  const latestCheckin = dashLatestDate(dashCheckinsFor(t), ['created_at', 'log_date', 'date']);
+  const logAge = latestCompleted ? dashDaysAgo(latestCompleted, at) : null;
+  const anyLogAge = latestAny ? dashDaysAgo(latestAny, at) : null;
+  const checkinAge = latestCheckin ? dashDaysAgo(latestCheckin, at) : null;
+  const programmeAge = t.programmePublishedAt ? dashDaysAgo(t.programmePublishedAt, at) : null;
+  const daysPerWeek = Math.min(6, Math.max(1, Number(t.days) ||
+    (t.program && t.program.days ? t.program.days.length : 3)));
+  const maxGap = Math.ceil(7 / daysPerWeek) + 2;
+  const reasons = [];
+  let irregular = false, watch = false;
+  if(logAge === null){
+    if(programmeAge !== null && programmeAge <= 2)
+      return {level:'nodata', irregular:false, watch:false, reasons:[],
+        label:'البرنامج لسه منشور ولسه ما بدأش', logAge, checkinAge, maxGap};
+    if(programmeAge === null || programmeAge > maxGap){
+      irregular = true;
+      reasons.push('مفيش تمرين مكتمل مسجل من ساعة ما البرنامج اتبعت');
+    }else{
+      watch = true;
+      reasons.push('لسه مفيش تمرين مكتمل مسجل');
+    }
+  }else if(logAge > maxGap){
+    irregular = true;
+    reasons.push('آخر تمرين مكتمل من ' + logAge + ' يوم');
+  }else if(logAge >= Math.max(3, maxGap - 1)){
+    watch = true;
+    reasons.push('آخر تمرين مكتمل من ' + logAge + ' أيام');
+  }
+  const todayIdx = (new Date(at).getDay() + 1) % 7; // Saturday = 0
+  const expectedByToday = (t.trainDays || []).filter(d => d < todayIdx).length;
+  const doneThisWeek = (t.weekDone || []).filter(Boolean).length;
+  const missedThisWeek = Math.max(0, expectedByToday - doneThisWeek);
+  if(missedThisWeek >= 2){
+    irregular = true;
+    reasons.push('فاته ' + missedThisWeek + ' أيام تدريب متوقعة الأسبوع ده');
+  }else if(missedThisWeek === 1){
+    watch = true;
+    reasons.push('فاته يوم تدريب متوقع الأسبوع ده');
+  }
+  if(checkinAge === null){
+    if(programmeAge === null || programmeAge >= 7){
+      watch = true;
+      reasons.push('لسه مفيش check-in مسجل');
+    }
+  }else if(checkinAge >= 14){
+    irregular = true;
+    reasons.push('آخر check-in من ' + checkinAge + ' يوم');
+  }else if(checkinAge >= 7){
+    watch = true;
+    reasons.push('آخر check-in من ' + checkinAge + ' أيام');
+  }
+  const unique = Array.from(new Set(reasons));
+  return {level:irregular ? 'irregular' : watch ? 'watch' : 'ok',
+    irregular, watch:watch && !irregular, reasons:unique,
+    label:irregular ? 'غير منتظم' : watch ? 'محتاج متابعة' : 'منتظم',
+    logAge, anyLogAge, checkinAge, programmeAge, maxGap, missedThisWeek};
+}
+function redDotHtml(count, label, small){
+  const n = Math.max(0, Math.trunc(Number(count) || 0));
+  if(!n) return '';
+  return '<span class="redDot' + (small ? ' small' : '') + '" role="img" aria-label="' +
+    esc(label || (n + ' تنبيه')) + '" title="' + esc(label || (n + ' تنبيه')) + '">' +
+    (small ? '' : (n > 99 ? '99+' : n)) + '</span>';
+}
+function dashTraineeStage(t, now){
+  const logs = dashLogsFor(t);
+  const checkins = dashCheckinsFor(t);
+  const latestLog = dashLatestDate(logs, ['log_date', 'created_at']);
+  const latestCheckin = dashLatestDate(checkins, ['created_at', 'log_date', 'date']);
+  const logAge = latestLog ? dashDaysAgo(latestLog, now) : null;
+  const checkinAge = latestCheckin ? dashDaysAgo(latestCheckin, now) : null;
+  const pendingDevice = (REAL.pendingDevices || []).some(d => d.user_id === t.id);
+  const irregularity = dashIrregularity(t, now);
+  let stage = 'active', reason = 'برنامجه شغال ومتابعته قريبة';
+  if(!t.programSent){
+    stage = 'new';
+    reason = t.claimedAt ? 'فعّل حسابه ومستني تقييمك وجدوله' : 'حسابه اتعمل ولسه ما فعّلش أو مستني جدوله';
+  }else if(t.accessDisabled){
+    stage = 'late'; reason = 'الحساب موقوف ومحتاج قرارك';
+  }else if(irregularity.irregular){
+    stage = 'late';
+    reason = irregularity.reasons[0] || 'غير منتظم في التمرين';
+  }else if(pendingDevice || irregularity.watch || dashWeightStalled(checkins, now)){
+    stage = 'follow';
+    reason = pendingDevice ? 'طلب جهاز جديد مستني موافقتك'
+      : dashWeightStalled(checkins, now) ? 'الوزن شبه ثابت في آخر قياساته'
+      : irregularity.reasons[0] || 'محتاج متابعة قريبة';
+  }else if(irregularity.level === 'nodata'){
+    reason = irregularity.label;
+  }
+  return {stage, reason, logAge, checkinAge, latestLog, latestCheckin, pendingDevice, irregularity};
+}
+function dashCoachAlerts(now){
+  const alerts = [];
+  (trainees || []).forEach(t => {
+    const info = dashTraineeStage(t, now);
+    const checkins = dashCheckinsFor(t);
+    if(info.pendingDevice)
+      alerts.push({kind:'device', urgent:true, trainee:t, title:'طلب جهاز جديد من ' + t.name,
+        text:'وافق بس لو متأكد إن الجهاز بتاعه، أو ارفض الطلب.', action:'dash-devices', label:'راجع طلب الجهاز'});
+    if(!t.programSent)
+      alerts.push({kind:'programme', urgent:false, trainee:t, title:t.name + ' مستني جدوله',
+        text:'لسه مفيش برنامج منشور له. ابنِ جدوله باختياراتك وراجع البريف قبل الإرسال.', action:'build', label:'ابنِ جدوله'});
+    else if(info.irregularity && info.irregularity.irregular)
+      alerts.push({kind:'irregular', urgent:true, trainee:t, title:t.name + ' غير منتظم في التمرين',
+        text:info.irregularity.reasons.join(' • ') + ' — كلّمه واعرف السبب.',
+        action:'detail', label:'افتح متابعته'});
+    else if(info.irregularity && info.irregularity.watch)
+      alerts.push({kind:'irregular', urgent:false, trainee:t, title:'متابعة انتظام ' + t.name,
+        text:info.irregularity.reasons.join(' • ') + '.', action:'detail', label:'افتح متابعته'});
+    const sub = currentSubscription('trainee', t.id);
+    const subState = subInfo(sub, now);
+    if(REAL.subscriptionsReady && sub && (subState.state === 'expired' || subState.state === 'paused' || subState.soon))
+      alerts.push({kind:'subscription', urgent:subState.urgent, trainee:t,
+        title:subState.state === 'expired'
+          ? 'اشتراك ' + t.name + ' منتهي'
+          : subState.state === 'paused'
+            ? 'اشتراك ' + t.name + ' موقوف'
+            : 'اشتراك ' + t.name + ' فاضل له ' + subState.remaining + ' يوم',
+        text:subState.state === 'expired'
+          ? 'انتهى في ' + fmtSubDate(subState.endsOn) + ' وحسابه مقفول لحد ما تجدد له يدويًا.'
+          : subState.state === 'paused'
+            ? 'الحساب مقفول مؤقتًا والأيام المتبقية محفوظة لحد ما تفعّل الاشتراك.'
+            : 'ينتهي في ' + fmtSubDate(subState.endsOn) + ' — فاضل ' + subState.remaining + ' يوم شامل النهارده.',
+        action:'subscriptions', label:'راجع الاشتراك'});
+    if(dashWeightStalled(checkins, now))
+      alerts.push({kind:'weight', urgent:false, trainee:t, title:'وزن ' + t.name + ' شبه ثابت',
+        text:'آخر قياسات الوزن على مدى أسبوعين أو أكتر اتحركت أقل من 0.3 كجم — راجع الالتزام قبل تعديل السعرات.',
+        action:'ai', label:'راجع مع المساعد'});
+  });
+  return alerts.sort((a, b) => Number(b.urgent) - Number(a.urgent));
+}
+function dashCoachMetrics(now){
+  const at = now || Date.now();
+  const logs = (REAL.dashboardData && REAL.dashboardData.logs) || [];
+  const recentExercise = logs.filter(l => !dashIsDayLog(l) && dashDaysAgo(l.log_date, at) >= 0 && dashDaysAgo(l.log_date, at) < 7);
+  const completedExercise = recentExercise.filter(l => l.completed).length;
+  const workoutKeys = new Set(logs.filter(l => dashIsDayLog(l) && l.completed &&
+    dashDaysAgo(l.log_date, at) >= 0 && dashDaysAgo(l.log_date, at) < 7)
+    .map(l => l.trainee_id + '|' + dashDayKey(l.log_date)));
+  const alerts = dashCoachAlerts(at);
+  const stages = {new:[], active:[], follow:[], late:[]};
+  (trainees || []).forEach(t => {
+    const info = dashTraineeStage(t, at);
+    stages[info.stage].push({trainee:t, info});
+  });
+  return {
+    trainees: (trainees || []).length,
+    adherence7: recentExercise.length ? Math.round(100 * completedExercise / recentExercise.length) : null,
+    exerciseLogs7: recentExercise.length,
+    completedExercise7: completedExercise,
+    workouts7: workoutKeys.size,
+    followUps: alerts.length,
+    urgentFollowUps: alerts.filter(a => a.urgent).length,
+    irregularTrainees: (trainees || []).filter(t => dashIrregularity(t, at).irregular).length,
+    subscriptionAlerts: alerts.filter(a => a.kind === 'subscription').length,
+    alerts, stages
+  };
+}
+function dashDailySeries(logs, days, now){
+  const at = new Date(now || Date.now()); at.setHours(12, 0, 0, 0);
+  const out = [];
+  for(let i = days - 1; i >= 0; i--){
+    const d = new Date(at); d.setDate(at.getDate() - i);
+    const key = dashDayKey(d);
+    const rows = (logs || []).filter(l => dashDayKey(l.log_date) === key);
+    const exercise = rows.filter(l => !dashIsDayLog(l));
+    const sets = exercise.reduce((sum, l) => sum + (Array.isArray(l.sets) ? l.sets.filter(s => s && s.done).length : 0), 0);
+    out.push({date:d, key, label:d.toLocaleDateString('ar-EG', {weekday:'short'}),
+      workouts:new Set(rows.filter(l => dashIsDayLog(l) && l.completed).map(l => l.trainee_id)).size,
+      completed:exercise.filter(l => l.completed).length,
+      total:exercise.length, sets});
+  }
+  return out;
+}
+function dashWeeklyVolume(logs, weeks, now){
+  const at = new Date(now || Date.now()); at.setHours(12, 0, 0, 0);
+  const out = [];
+  for(let i = weeks - 1; i >= 0; i--){
+    const end = new Date(at); end.setDate(at.getDate() - i * 7);
+    const start = new Date(end); start.setDate(end.getDate() - 6);
+    const rows = (logs || []).filter(l => {
+      const d = dashDate(l.log_date);
+      return d && d >= new Date(start.getFullYear(), start.getMonth(), start.getDate()) &&
+        d <= new Date(end.getFullYear(), end.getMonth(), end.getDate(), 23, 59, 59) && !dashIsDayLog(l);
+    });
+    out.push({label:i === 0 ? 'الأسبوع ده' : 'من ' + i + ' أسبوع',
+      sets:rows.reduce((sum, l) => sum + (Array.isArray(l.sets) ? l.sets.filter(s => s && s.done).length : 0), 0),
+      completed:rows.filter(l => l.completed).length});
+  }
+  return out;
+}
+function dashStreak(logs, now){
+  const days = new Set((logs || []).filter(l => dashIsDayLog(l) && l.completed).map(l => dashDayKey(l.log_date)));
+  if(!days.size) return 0;
+  const cursor = new Date(now || Date.now()); cursor.setHours(12, 0, 0, 0);
+  if(!days.has(dashDayKey(cursor))) cursor.setDate(cursor.getDate() - 1);
+  let streak = 0;
+  while(days.has(dashDayKey(cursor))){ streak++; cursor.setDate(cursor.getDate() - 1); }
+  return streak;
+}
+function dashFmt(value, suffix){
+  return value === null || value === undefined ? '—' : value + (suffix || '');
+}
+function dashKpi(icon, label, value, hint, delta, deltaClass){
+  return '<article class="card kpiCard"><div class="kpiTop"><span class="kpiIco">' + icon + '</span><span>' + label + '</span></div>' +
+    '<div class="kpiValue">' + value + '</div><div class="kpiHint">' + hint + '</div>' +
+    (delta ? '<div class="kpiDelta ' + (deltaClass || '') + '">' + delta + '</div>' : '') + '</article>';
+}
+function dashBarChart(series, valueKey, unit, emptyText){
+  const values = (series || []).map(x => Number(x[valueKey]) || 0);
+  if(!values.some(v => v > 0)) return '<div class="chartEmpty">' + emptyText + '</div>';
+  const max = Math.max.apply(null, values.concat([1]));
+  const w = 640, h = 210, base = 174, top = 24, slot = w / Math.max(1, series.length);
+  const barW = Math.min(42, slot * 0.58);
+  let bars = '<line x1="8" y1="' + base + '" x2="' + (w - 8) + '" y2="' + base + '" stroke="rgba(255,205,170,.28)" stroke-width="1"/>';
+  series.forEach((point, i) => {
+    const value = Number(point[valueKey]) || 0;
+    const bh = Math.max(4, (base - top) * value / max);
+    const x = i * slot + (slot - barW) / 2;
+    const y = base - bh;
+    bars += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1) +
+      '" height="' + bh.toFixed(1) + '" rx="9" fill="url(#dashBarGrad)"><title>' +
+      esc(point.label + ': ' + value + ' ' + unit) + '</title></rect>' +
+      '<text x="' + (x + barW / 2).toFixed(1) + '" y="' + Math.max(14, y - 7).toFixed(1) +
+      '" text-anchor="middle" fill="#fff8f1" font-size="13" font-weight="800">' + value + '</text>' +
+      '<text x="' + (x + barW / 2).toFixed(1) + '" y="198" text-anchor="middle" fill="#e7c9b4" font-size="12" font-weight="700">' +
+      esc(point.label) + '</text>';
+  });
+  return '<svg class="chartSvg" viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="شارت أعمدة">' +
+    '<defs><linearGradient id="dashBarGrad" x1="0" y1="0" x2="0" y2="1">' +
+    '<stop offset="0%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#ea580c"/></linearGradient></defs>' + bars + '</svg>';
+}
+function dashLineChart(points, unit, emptyText){
+  const clean = (points || []).filter(p => p && isFinite(Number(p.value)));
+  if(clean.length < 2) return '<div class="chartEmpty">' + emptyText + '</div>';
+  const values = clean.map(p => Number(p.value));
+  let min = Math.min.apply(null, values), max = Math.max.apply(null, values);
+  if(min === max){ min -= 1; max += 1; }
+  const pad = (max - min) * 0.16; min -= pad; max += pad;
+  const w = 640, h = 215, left = 46, right = 18, top = 24, base = 176;
+  const x = i => left + (w - left - right) * (clean.length === 1 ? 0.5 : i / (clean.length - 1));
+  const y = v => base - (base - top) * (v - min) / (max - min);
+  const path = clean.map((p, i) => (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(Number(p.value)).toFixed(1)).join(' ');
+  const area = path + ' L' + x(clean.length - 1).toFixed(1) + ' ' + base + ' L' + x(0).toFixed(1) + ' ' + base + ' Z';
+  let dots = '';
+  clean.forEach((p, i) => {
+    if(clean.length > 14 && i % Math.ceil(clean.length / 12) !== 0 && i !== clean.length - 1) return;
+    dots += '<circle cx="' + x(i).toFixed(1) + '" cy="' + y(Number(p.value)).toFixed(1) +
+      '" r="5" fill="#fff7ed" stroke="#f97316" stroke-width="3"><title>' +
+      esc(p.date.toLocaleDateString('ar-EG') + ': ' + p.value + ' ' + unit) + '</title></circle>';
+  });
+  const first = clean[0], last = clean[clean.length - 1];
+  return '<svg class="chartSvg" viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="شارت خطي">' +
+    '<defs><linearGradient id="dashAreaGrad" x1="0" y1="0" x2="0" y2="1">' +
+    '<stop offset="0%" stop-color="rgba(249,115,22,.42)"/><stop offset="100%" stop-color="rgba(249,115,22,.02)"/></linearGradient></defs>' +
+    '<line x1="' + left + '" y1="' + base + '" x2="' + (w - right) + '" y2="' + base + '" stroke="rgba(255,205,170,.28)"/>' +
+    '<path d="' + area + '" fill="url(#dashAreaGrad)"/><path d="' + path + '" fill="none" stroke="#fb923c" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>' +
+    dots +
+    '<text x="' + left + '" y="202" fill="#e7c9b4" font-size="12" font-weight="700">' + esc(first.date.toLocaleDateString('ar-EG', {day:'numeric', month:'short'})) + ' • ' + first.value + ' ' + unit + '</text>' +
+    '<text x="' + (w - right) + '" y="202" text-anchor="end" fill="#fff8f1" font-size="12" font-weight="900">' + esc(last.date.toLocaleDateString('ar-EG', {day:'numeric', month:'short'})) + ' • ' + last.value + ' ' + unit + '</text></svg>';
+}
+function dashCaloriesChart(trainee){
+  const n = trainee && trainee.nutrition;
+  if(!n || !n.sent || !Number(n.cal))
+    return '<div class="chartEmpty">لسه مفيش خطة تغذية منشورة بسعرات محددة، فمش هنعرض رقم وهمي.</div>';
+  const target = Number(n.cal);
+  const adherence = Math.max(0, Math.min(100, Number(trainee.nutriAdh) || 0));
+  const hasAdherence = dashCheckinsFor(trainee).some(c => c.nutrition_adherence != null);
+  const estimated = hasAdherence ? Math.round(target * adherence / 100) : null;
+  const pct = estimated === null ? 0 : Math.min(100, Math.round(estimated / target * 100));
+  return '<div class="kv"><span>هدف السعرات المنشور</span><b>' + target.toLocaleString('en') + ' سعرة</b></div>' +
+    '<div class="kv"><span>تقدير آخر التزام مسجل</span><b>' +
+    (estimated === null ? 'لسه مفيش التزام تغذية مسجل' : estimated.toLocaleString('en') + ' سعرة تقريبًا (' + adherence + '٪)') + '</b></div>' +
+    '<div class="bar" style="margin:12px 0 6px"><i style="width:' + pct + '%"></i></div>' +
+    '<p class="small" style="margin:0">التقدير ده من نسبة التزام التغذية في آخر check-in، مش عدّ سعرات فعلي من وجبات مسجلة.</p>' +
+    '<div class="macroGrid"><div class="macroBox"><b>' + esc(n.protein || '—') + ' جم</b><span>بروتين</span></div>' +
+    '<div class="macroBox"><b>' + esc(n.carbs || '—') + ' جم</b><span>كارب</span></div>' +
+    '<div class="macroBox"><b>' + esc(n.fat || '—') + ' جم</b><span>دهون</span></div></div>';
+}
+function dashTopBar(title, subtitle, searchPlaceholder, primaryLabel, primaryAction){
+  return '<section class="card glassTop"><div class="glassTopTitle"><h2>' + title + '</h2><p class="small">' + subtitle + '</p></div>' +
+    (searchPlaceholder ? '<label class="glassSearch"><span class="glassSearchIcon" aria-hidden="true">⌕</span>' +
+      '<input class="inp" id="dashSearch" type="search" placeholder="' + esc(searchPlaceholder) + '" value="' +
+      esc(REAL.dashboardSearch || '') + '" ' + AIn('realDashSearch') + ' aria-label="' + esc(searchPlaceholder) + '"></label>' : '') +
+    (primaryLabel ? '<button class="btn pri" ' + primaryAction + '>+ ' + primaryLabel + '</button>' : '') + '</section>';
+}
+function dashMatchesSearch(t){
+  const q = String(REAL.dashboardSearch || '').trim().toLowerCase();
+  if(!q) return true;
+  return [t.name, t.username, t.goal, t.program && t.program.name].join(' ').toLowerCase().indexOf(q) >= 0;
+}
+function dashPipelineHtml(metrics){
+  const defs = [
+    ['new', 'جدد / تقييم', 'لسه مفيش برنامج منشور'],
+    ['active', 'برنامج شغال', 'تسجيل ومتابعة قريبة'],
+    ['follow', 'محتاج متابعة', 'check-in أو جهاز أو وزن ثابت'],
+    ['late', 'متأخر', 'مفيش تسجيل من أسبوع أو أكتر']
+  ];
+  return '<div class="pipeWrap" aria-label="مراحل متابعة المتدربين"><div class="pipeGrid">' + defs.map(def => {
+    const rows = (metrics.stages[def[0]] || []).filter(row => dashMatchesSearch(row.trainee));
+    return '<section class="card pipeCol" data-stage="' + def[0] + '"><div class="pipeHead"><span class="pipeDot"></span>' +
+      '<h3>' + def[1] + '</h3><span class="pipeCount">' + rows.length + '</span></div>' +
+      '<p class="pipeHint">' + def[2] + '</p>' +
+      (rows.length ? rows.map(row => {
+        const t = row.trainee;
+        const alert = traineeAlertInfo(t.id);
+        const subState = alert ? alert.subscription : subInfo(null);
+        return '<button class="pipeCard" ' + A('openTDetail', t.id) + '><b>' +
+          redDotHtml(alert ? alert.count : 0,
+            alert && alert.irregularity.irregular ? 'غير منتظم: ' + alert.irregularity.reasons.join(' • ') : subState.label, true) +
+          esc(t.name) + '</b>' +
+          '<span>' + esc(t.goal) + ' • ' + (t.programSent ? esc(t.program.name) : 'مستني الجدول') + '</span>' +
+          '<span>' + esc(row.info.reason) + '</span>' +
+          '<span>آخر تمرين: ' + esc(t.last) + ' • التزام آخر 28 يوم: ' + t.adherence + '٪</span>' +
+           '<span>الاشتراك: ' + esc(REAL.subscriptionsReady ? subState.label : 'لسه محتاج تفعيل قاعدة البيانات') +
+            (subState.remaining !== null && subState.state !== 'expired' ? ' • فاضل ' + subState.remaining + ' يوم' : '') +
+          '</span></button>';
+      }).join('') : '<div class="pipeEmpty">مفيش متدربين في المرحلة دي دلوقتي.</div>') + '</section>';
+  }).join('') + '</div></div>';
+}
+function dashAlertsHtml(alerts){
+  if(!alerts.length)
+    return '<section class="card"><div class="alertList"><div class="alertItem ok"><span class="alertIco">✓</span>' +
+      '<div class="alertBody"><b>مفيش متابعات مستحقة دلوقتي</b><p>كل المتدربين عندهم برنامج أو تسجيل/check-in قريب حسب البيانات المحملة.</p></div></div></div></section>';
+  return '<section class="card"><div class="alertList">' + alerts.slice(0, 12).map(a => {
+    const action = a.action === 'build' ? A('buildFor', a.trainee.id)
+      : a.action === 'ai' ? A('aiFor', a.trainee.id)
+      : a.action === 'dash-devices' ? A('railGo', 'dash', 'dash-devices')
+      : a.action === 'subscriptions' ? A('railGo', 'followup', 'dash-subscriptions')
+      : A('openTDetail', a.trainee.id);
+    return '<div class="alertItem' + (a.urgent ? ' urgent' : '') + '"><span class="alertIco">' + (a.urgent ? '!' : '•') + '</span>' +
+      '<div class="alertBody"><b>' + esc(a.title) + '</b><p>' + esc(a.text) + '</p></div>' +
+      '<button class="btn sm ' + (a.urgent ? 'gold' : '') + '" ' + action + '>' + esc(a.label) + '</button></div>';
+  }).join('') + '</div>' +
+    (alerts.length > 12 ? '<p class="small" style="margin:10px 0 0">وفي ' + (alerts.length - 12) + ' متابعة تانية في كروت المتدربين تحت.</p>' : '') +
+    '</section>';
+}
+function dashCoachDashboardHtml(){
+  if(!(REAL.profile && isCoachLikeProfile(REAL.profile))) return '';
+  const metrics = dashCoachMetrics();
+  const logs = (REAL.dashboardData && REAL.dashboardData.logs) || [];
+  const daily = dashDailySeries(logs, 7);
+  const volume = dashWeeklyVolume(logs, 6);
+  const selected = trainees.find(t => t.id === S.selTrainee) || trainees[0] || null;
+  const weightPoints = selected ? dashWeightPoints(dashCheckinsFor(selected)) : [];
+  const isMaster = isMasterProfile(REAL.profile);
+  const masterCounts = isMaster ? masterPendingCounts(REAL.masterCoaches || []) : null;
+  const masterTrainees = isMaster ? (REAL.masterCoaches || []).reduce((n, c) => n + (Number(c.trainee_count) || 0), 0) : 0;
+  return '<div id="dash-glassy">' +
+    dashTopBar(isMaster ? 'متابعة متدربينك' : 'المتابعة',
+      isMaster ? 'مدربينك ومتدربينك وطلبات الموافقة في نظرة واحدة' : 'متدربينك والتزامهم واللي محتاج تدخلك النهارده',
+      'دوّر في Pipeline باسم متدرب أو هدفه أو برنامجه', 'عميل جديد', A('go', 'assess')) +
+    '<div class="kpiGrid">' +
+      dashKpi('◉', isMaster ? 'متدربينك' : 'المتدربين', metrics.trainees,
+        isMaster ? 'مرتبطين بيك انت كمدرب' : 'مرتبطين بحسابك دلوقتي',
+        isMaster ? masterCounts.coaches + ' مدرب • ' + masterTrainees + ' متدرب عند كل المدربين' : '', '') +
+      dashKpi('✓', 'التزام آخر 7 أيام', dashFmt(metrics.adherence7, '٪'),
+        metrics.exerciseLogs7 ? metrics.completedExercise7 + ' من ' + metrics.exerciseLogs7 + ' تمرين مسجل اكتمل' : 'لسه مفيش تسجيلات تمرين آخر 7 أيام',
+        metrics.adherence7 === null ? 'مفيش بيانات كفاية' : metrics.adherence7 >= 80 ? 'إيقاع كويس' : 'محتاج متابعة',
+        metrics.adherence7 === null ? 'warn' : metrics.adherence7 >= 80 ? '' : 'warn') +
+      dashKpi('↗', 'تمارين مكتملة', metrics.workouts7,
+        'أيام تمرين اتقفلت آخر 7 أيام من كل متدربينك', '', '') +
+      dashKpi('!', 'متابعات مستحقة', metrics.followUps,
+        metrics.urgentFollowUps ? metrics.urgentFollowUps + ' منها عاجلة' : 'مفيش متابعات عاجلة',
+        isMaster && (masterCounts.pendingCoaches || masterCounts.pendingDevices)
+          ? masterCounts.pendingCoaches + ' طلب حساب و' + masterCounts.pendingDevices + ' طلب جهاز مدرب' : '',
+        metrics.urgentFollowUps ? 'bad' : metrics.followUps ? 'warn' : '') +
+    '</div>' +
+    secHead(1, 'Pipeline المتابعة', 'المرحلة مشتقة من البرنامج وآخر تسجيل وآخر check-in وطلبات الأجهزة — مش حالة محفوظة جديدة.', 'dash-pipeline') +
+    dashPipelineHtml(metrics) +
+    secHead(2, 'تنبيهات المتابعة', 'اللي محتاج قرار أو مكالمة منك، مرتب العاجل الأول.', 'dash-alerts') +
+    dashAlertsHtml(metrics.alerts) +
+    coachSubscriptionsHtml() +
+    secHead(4, 'الشارتات', 'من تسجيلات التمرين والـcheck-ins الحقيقية المحملة لحسابك.', 'dash-charts') +
+    '<div class="chartGrid">' +
+      '<section class="card chartCard"><div class="chartHead"><div style="flex:1"><h3>تمارين مكتملة آخر 7 أيام</h3>' +
+      '<p class="small">عدد المتدربين اللي قفلوا يوم تمرين كل يوم</p></div><span class="tag">workout_logs</span></div>' +
+      dashBarChart(daily, 'workouts', 'تمرين', 'لسه مفيش أيام تمرين مكتملة آخر 7 أيام.') +
+      '<div class="chartLegend"><span><i></i>أيام مكتملة</span></div></section>' +
+      '<section class="card chartCard"><div class="chartHead"><div style="flex:1"><h3>حجم التدريب الأسبوعي</h3>' +
+      '<p class="small">مجموعات منجزة فعليًا آخر 6 أسابيع</p></div><span class="tag">sets</span></div>' +
+      dashBarChart(volume, 'sets', 'مجموعة', 'لسه مفيش مجموعات منجزة مسجلة عشان نحسب حجم التدريب.') +
+      '<div class="chartLegend"><span><i></i>مجموعات منجزة</span></div></section>' +
+      '<section class="card chartCard"><div class="chartHead"><div style="flex:1"><h3>اتجاه وزن ' + (selected ? esc(selected.name) : 'المتدرب') + '</h3>' +
+      '<p class="small">من قياسات الوزن في الـcheck-ins، واختار متدرب من كروته تحت لتغييره</p></div><span class="tag">check_ins</span></div>' +
+      dashLineChart(weightPoints, 'كجم', selected ? 'محتاج قياسين وزن على الأقل في الـcheck-ins عشان يظهر اتجاه حقيقي.' : 'لسه مفيش متدربين مرتبطين بيك.') +
+      '<div class="chartLegend"><span><i></i>الوزن المسجل</span></div></section>' +
+      '<section class="card chartCard"><div class="chartHead"><div style="flex:1"><h3>سعرات ' + (selected ? esc(selected.name) : 'المتدرب') + ' مقابل الهدف</h3>' +
+      '<p class="small">هدف منشور وتقدير من آخر التزام تغذية مسجل</p></div><span class="tag">nutrition</span></div>' +
+      (selected ? dashCaloriesChart(selected) : '<div class="chartEmpty">لسه مفيش متدربين مرتبطين بيك.</div>') +
+      '</section>' +
+    '</div></div>';
+}
+function dashMasterDashboardHtml(){
+  const coaches = REAL.masterCoaches || [];
+  const counts = masterPendingCounts(coaches);
+  const approved = coaches.filter(c => c.role === 'coach' && c.coach_status === 'approved').length;
+  const totalTrainees = coaches.reduce((n, c) => n + (Number(c.trainee_count) || 0), 0);
+  const stages = {
+    pending: coaches.filter(c => c.role === 'coach' && c.coach_status === 'pending'),
+    device: coaches.filter(c => c.role === 'coach' && c.coach_status === 'approved' && (c.devices || []).some(d => d.status === 'pending')),
+    active: coaches.filter(c => c.role === 'coach' && c.coach_status === 'approved' && !(c.devices || []).some(d => d.status === 'pending')),
+    stopped: coaches.filter(c => c.role === 'coach' && ['rejected', 'disabled'].includes(c.coach_status))
+  };
+  const defs = [
+    ['pending', 'طلبات حسابات', 'مستنية موافقتك على الحساب والجهاز الأول'],
+    ['device', 'طلبات أجهزة', 'مدرب معتمد داخل من جهاز جديد'],
+    ['active', 'مدربين شغالين', 'معتمدين ومفيش طلب جهاز معلق'],
+    ['stopped', 'مرفوض / موقوف', 'مش هيقدروا يدخلوا لوحاتهم']
+  ];
+  return dashTopBar('لوحة الماستر', 'المدربين والطلبات والمتدربين في نظرة واحدة', '', 'اعمل كود دعوة', A('railGo', 'master', 'master-invite')) +
+    '<div class="kpiGrid">' +
+      dashKpi('◉', 'المدربين', counts.coaches, approved + ' مدرب معتمد وشغال', '', '') +
+      dashKpi('!', 'طلبات مستنية', counts.pendingCoaches + counts.pendingDevices,
+        counts.pendingCoaches + ' حساب و' + counts.pendingDevices + ' جهاز',
+        counts.pendingCoaches + counts.pendingDevices ? 'محتاجة قرارك' : 'مفيش طلبات معلقة',
+        counts.pendingCoaches + counts.pendingDevices ? 'warn' : '') +
+      dashKpi('✓', 'مدربين معتمدين', approved, 'يقدروا يدخلوا من أجهزتهم المعتمدة', '', '') +
+      dashKpi('↗', 'متدربين كل المدربين', totalTrainees, 'مجموع trainee_count من قائمة المدربين', '', '') +
+    '</div>' +
+    secHead(1, 'Pipeline المدربين', 'مراحل مشتقة من حالة الحساب وطلبات الأجهزة الحالية.', 'master-pipeline') +
+    '<div class="pipeWrap"><div class="pipeGrid">' + defs.map(def => {
+      const rows = stages[def[0]] || [];
+      return '<section class="card pipeCol" data-stage="' + (def[0] === 'active' ? 'active' : def[0] === 'stopped' ? 'late' : 'follow') + '">' +
+        '<div class="pipeHead"><span class="pipeDot"></span><h3>' + def[1] + '</h3><span class="pipeCount">' + rows.length + '</span></div>' +
+        '<p class="pipeHint">' + def[2] + '</p>' +
+        (rows.length ? rows.map(c => {
+          const subState = subInfo(currentSubscription('coach', c.id));
+          return '<button class="pipeCard" ' + A('railGo', 'followup', 'master-subscriptions') + '>' +
+          '<b>' + redDotHtml(subState.urgent ? 1 : 0, subState.label, true) + esc(c.display_name) + '</b>' +
+          '<span>' + esc(c.username || c.email || 'من غير اسم مستخدم ظاهر') + '</span>' +
+          '<span>' + (Number(c.trainee_count) || 0) + ' متدرب • آخر دخول: ' + (c.last_login_at ? esc(fmtDateTime(c.last_login_at)) : 'لسه') + '</span>' +
+           '<span>الاشتراك: ' + esc(REAL.subscriptionsReady ? subState.label : 'لسه محتاج تفعيل قاعدة البيانات') +
+            (subState.remaining !== null && subState.state !== 'expired' ? ' • فاضل ' + subState.remaining + ' يوم' : '') +
+          '</span></button>';
+        }).join('')
+          : '<div class="pipeEmpty">مفيش مدربين في المرحلة دي دلوقتي.</div>') + '</section>';
+    }).join('') + '</div></div>' + masterSubscriptionsHtml();
+}
+function dashTraineeDashboardHtml(t){
+  if(!t) return '';
+  const logs = dashLogsFor(t);
+  const checkins = dashCheckinsFor(t);
+  const daily = dashDailySeries(logs, 7);
+  const volume = dashWeeklyVolume(logs, 6);
+  const weightPoints = dashWeightPoints(checkins);
+  const streak = dashStreak(logs);
+  const weekDone = (t.weekDone || []).filter(Boolean).length;
+  const weekTarget = Math.max(1, Number(t.days) || (t.program && t.program.days ? t.program.days.length : 1));
+  const weekPct = Math.min(100, Math.round(100 * weekDone / weekTarget));
+  const latestWeight = weightPoints.length ? weightPoints[weightPoints.length - 1].value : null;
+  const firstWeight = weightPoints.length ? weightPoints[0].value : null;
+  const weightDelta = latestWeight !== null && firstWeight !== null && weightPoints.length > 1
+    ? Math.round((latestWeight - firstWeight) * 10) / 10 : null;
+  const n = t.nutrition;
+  return '<div id="tr-glassy">' +
+    dashTopBar('متابعتك وتقدمك', 'أرقامك من برنامجك وتسجيلاتك وcheck-ins بتاعتك بس', '',
+      t.programSent ? 'تمرين النهارده' : 'حدّث البيانات',
+      t.programSent ? A('railGo', 'trainee', 'tr-ex') : A('realRefresh')) +
+    '<div class="kpiGrid">' +
+      dashKpi('✓', 'إنجاز الأسبوع', weekDone + ' / ' + weekTarget,
+        weekPct + '٪ من أيام برنامجك الأسبوعية', weekPct >= 100 ? 'أسبوعك كامل ✓' : 'كمّل على نفس الإيقاع', weekPct >= 100 ? '' : 'warn') +
+      dashKpi('↗', 'الالتزام آخر 28 يوم', t.adherence + '٪',
+        'من التمارين المسجلة والمكتملة في حسابك', '', t.adherence >= 80 ? '' : 'warn') +
+      dashKpi('◉', 'استمرارية الأيام', streak,
+        streak ? 'يوم تمرين مكتمل ورا بعض لحد النهارده أو امبارح' : 'لسه مفيش يوم تمرين مكتمل مسجل', '', streak ? '' : 'warn') +
+      dashKpi('•', 'آخر وزن مسجل', latestWeight === null ? '—' : latestWeight + ' كجم',
+        weightDelta === null ? 'سجل وزنك في التغذية عشان يظهر الاتجاه' : 'التغير من أول قياس: ' + (weightDelta > 0 ? '+' : '') + weightDelta + ' كجم',
+        n && n.sent ? 'هدفك ' + Number(n.cal).toLocaleString('en') + ' سعرة' : 'لسه مفيش خطة تغذية منشورة', '') +
+    '</div>' +
+    traineeSubscriptionHtml(t) +
+    secHead(2, 'شارتات تقدمك', 'من تسجيلاتك الحقيقية، ولو البيانات لسه قليلة هنقولك بدل ما نخترع أرقام.', 'tr-charts') +
+    '<div class="chartGrid">' +
+      '<section class="card chartCard"><div class="chartHead"><div style="flex:1"><h3>تمارينك آخر 7 أيام</h3>' +
+      '<p class="small">الأيام اللي قفلتها من تمرين النهارده</p></div><span class="tag">logs</span></div>' +
+      dashBarChart(daily, 'workouts', 'تمرين', 'لسه مفيش أيام تمرين مكتملة آخر 7 أيام — أول يوم تقفله هيظهر هنا.') +
+      '<div class="chartLegend"><span><i></i>أيام مكتملة</span></div></section>' +
+      '<section class="card chartCard"><div class="chartHead"><div style="flex:1"><h3>حجم تدريبك الأسبوعي</h3>' +
+      '<p class="small">المجموعات اللي علمت عليها منجزة آخر 6 أسابيع</p></div><span class="tag">sets</span></div>' +
+      dashBarChart(volume, 'sets', 'مجموعة', 'لسه مفيش مجموعات منجزة مسجلة عشان نحسب حجم تدريبك.') +
+      '<div class="chartLegend"><span><i></i>مجموعات منجزة</span></div></section>' +
+      '<section class="card chartCard"><div class="chartHead"><div style="flex:1"><h3>اتجاه وزنك</h3>' +
+      '<p class="small">من قياسات الوزن اللي سجلتها في الـcheck-ins</p></div><span class="tag">check_ins</span></div>' +
+      dashLineChart(weightPoints, 'كجم', 'محتاج قياسين وزن على الأقل عشان يظهر اتجاه وزنك الحقيقي.') +
+      '<div class="chartLegend"><span><i></i>الوزن المسجل</span></div></section>' +
+      '<section class="card chartCard"><div class="chartHead"><div style="flex:1"><h3>سعراتك مقابل الهدف</h3>' +
+      '<p class="small">هدف الكوتش المنشور وآخر التزام تغذية سجلته</p></div><span class="tag">nutrition</span></div>' +
+      dashCaloriesChart(t) + '</section>' +
+    '</div></div>';
+}
+
+
+
+/* ---------- subscriptions UI (inside «المتابعة» only) ---------- */
+function subKey(type, id){ return type + ':' + id; }
+function subDraftFor(type, id){
+  const key = subKey(type, id);
+  if(!REAL.subDrafts[key]){
+    const cur = currentSubscription(type, id);
+    REAL.subDrafts[key] = {
+      plan: cur && cur.plan_name || '',
+      start: subDateKey(new Date()),
+      days: 30,
+      note: cur && cur.note || '',
+      renewDays: 30,
+      renewMode: 'end'
+    };
+  }
+  return REAL.subDrafts[key];
+}
+function subStatusTag(info){
+  if(!REAL.subscriptionsReady) return '<span class="tag y">لسه محتاج تفعيل قاعدة البيانات</span>';
+  const cls = info.state === 'active' ? 'g'
+    : info.state === 'expiring' || info.state === 'upcoming' ? 'y'
+    : info.state === 'none' ? '' : 'r';
+  const extra = info.state === 'active' || info.state === 'expiring'
+    ? ' • فاضل ' + info.remaining + ' يوم'
+    : info.state === 'paused' ? ' • فاضل ' + info.remaining + ' يوم محفوظة'
+    : info.state === 'expired' ? ' • انتهى ' + fmtSubDate(info.endsOn)
+    : info.state === 'upcoming' ? ' • يبدأ ' + fmtSubDate(info.startsOn) : '';
+  return '<span class="tag ' + cls + '">' + esc(info.label + extra) + '</span>';
+}
+function subDetailsHtml(sub, info){
+  if(!REAL.subscriptionsReady)
+    return '<p class="small" style="margin:8px 0 0">' + esc(REAL.subscriptionsError) + '</p>';
+  if(!sub)
+    return '<p class="small" style="margin:8px 0 0">لسه مفيش اشتراك محدد، فالحساب مش مقفول باشتراك. أول ما تحدد اشتراك، تاريخ النهاية هيبقى آخر يوم نشط والقفل من اليوم اللي بعده.</p>';
+  return '<div class="kv" style="margin-top:8px"><span>الباقة</span><b>' + esc(sub.plan_name || 'اشتراك') + '</b></div>' +
+    '<div class="kv"><span>بدأ</span><b>' + fmtSubDate(info.startsOn) + '</b></div>' +
+    '<div class="kv"><span>ينتهي (آخر يوم نشط)</span><b>' + fmtSubDate(info.endsOn) + '</b></div>' +
+    '<div class="kv"><span>المدة</span><b>' + info.total + ' يوم</b></div>' +
+    '<div class="kv"><span>المتبقي</span><b>' +
+      (info.state === 'expired' ? 'منتهي من ' + info.expiredDays + ' يوم — الحساب مقفول لحد التجديد'
+        : info.remaining + ' يوم شامل النهارده') + '</b></div>' +
+    '<div class="bar" style="margin-top:9px"><i style="width:' + info.progress + '%"></i></div>' +
+    (sub.note ? '<p class="small" style="margin:8px 0 0">ملاحظة: ' + esc(sub.note) + '</p>' : '');
+}
+function subManageHtml(type, id, name){
+  const key = subKey(type, id);
+  if(REAL.subOpenFor !== key) return '';
+  const d = subDraftFor(type, id);
+  const cur = currentSubscription(type, id);
+  const info = subInfo(cur);
+  const period = subPeriod(d.start, d.days);
+  const renewal = subRenewal(cur, d.renewDays, d.renewMode);
+  const busy = !!REAL.subBusy;
+  const quick = [7,14,30,60,90].map(days =>
+    '<button type="button" class="chip' + (Number(d.days) === days ? ' on' : '') + '" ' +
+    A('realSubQuick', type, id, 'days', days) + '>' + days + ' يوم</button>').join('');
+  const renewQuick = [7,14,30,60,90].map(days =>
+    '<button type="button" class="chip' + (Number(d.renewDays) === days ? ' on' : '') + '" ' +
+    A('realSubQuick', type, id, 'renewDays', days) + '>' + days + ' يوم</button>').join('');
+  return '<div class="subManage">' +
+    '<h3>تحديد اشتراك ' + esc(name) + '</h3>' +
+    '<p class="small">الدفع والاتفاق بره التطبيق. تاريخ النهاية آخر يوم نشط، والقفل من اليوم اللي بعده من غير فترة سماح. التجديد اليدوي بس يفتح الحساب.</p>' +
+    '<div class="row subFormRow">' +
+      '<div class="field"><label class="f">اسم الباقة (اختياري)</label>' +
+      '<input class="inp" type="text" placeholder="مثال: شهري" value="' + esc(d.plan) + '" ' +
+      'data-sub-field="plan" ' + AIn('realSubDraft', type, id, 'plan') + '></div>' +
+      '<div class="field"><label class="f">تاريخ البداية</label>' +
+      '<input class="inp" type="date" dir="ltr" value="' + esc(d.start) + '" ' +
+      'data-sub-field="start" ' + AIn('realSubDraft', type, id, 'start') + '></div>' +
+      '<div class="field"><label class="f">المدة بالأيام</label>' +
+      '<input class="inp" type="number" min="1" max="3650" step="1" dir="ltr" value="' + esc(d.days) + '" ' +
+      'data-sub-field="days" ' + AIn('realSubDraft', type, id, 'days') + '></div>' +
+    '</div><div class="row" style="margin-top:9px">' + quick + '</div>' +
+    '<div class="field" style="margin-top:10px"><label class="f">ملاحظة (اختياري)</label>' +
+    '<input class="inp" type="text" placeholder="ملاحظة داخلية عن الاشتراك" value="' + esc(d.note) + '" ' +
+    'data-sub-field="note" ' + AIn('realSubDraft', type, id, 'note') + '></div>' +
+    '<p class="small" style="margin:9px 0">' + (period
+      ? 'هيبدأ ' + fmtSubDate(period.starts_on) + ' وينتهي ' + fmtSubDate(period.ends_on) +
+        ' — ' + period.duration_days + ' يوم، وتاريخ النهاية آخر يوم نشط.'
+      : 'اكتب تاريخ بداية ومدة صح من 1 لـ 3650 يوم.') + '</p>' +
+    '<div class="row"><button class="btn pri sm" ' + (busy || !REAL.subscriptionsReady ? 'disabled ' : '') +
+      A('realSubSave', type, id) + '>' + (cur ? 'احفظ الاشتراك' : 'حدّد الاشتراك') + '</button>' +
+    (cur && info.state !== 'expired'
+      ? '<button class="btn sm ' + (info.state === 'paused' ? 'pri' : 'danger') + '" ' +
+        (busy || !REAL.subscriptionsReady ? 'disabled ' : '') + A('realSubPauseToggle', type, id) + '>' +
+        (info.state === 'paused' ? 'فعّل الاشتراك وافتح الحساب' : 'اوقف الاشتراك واقفل الحساب') + '</button>' : '') +
+    '</div>' +
+    '<div class="subRenew"><h3>تجديد يدوي</h3>' +
+    '<div class="row">' + renewQuick +
+      '<div class="field" style="flex:0 1 150px"><label class="f">أيام التجديد</label>' +
+      '<input class="inp" type="number" min="1" max="3650" step="1" dir="ltr" value="' + esc(d.renewDays) + '" ' +
+      'data-sub-field="renewDays" ' + AIn('realSubDraft', type, id, 'renewDays') + '></div></div>' +
+    '<div class="row" style="margin-top:9px">' +
+      '<button type="button" class="chip' + (d.renewMode === 'end' ? ' on' : '') + '" ' +
+      A('realSubDraftValue', type, id, 'renewMode', 'end') + '>زوّد من نهاية الاشتراك الحالي</button>' +
+      '<button type="button" class="chip' + (d.renewMode === 'today' ? ' on' : '') + '" ' +
+      A('realSubDraftValue', type, id, 'renewMode', 'today') + '>ابدأ من النهارده</button></div>' +
+    '<p class="small" style="margin:9px 0">' + (renewal
+      ? 'بعد التجديد: يبدأ ' + fmtSubDate(renewal.starts_on) + ' وينتهي ' + fmtSubDate(renewal.ends_on) +
+        ' — المدة الكلية ' + renewal.duration_days + ' يوم والحساب يفتح فورًا.'
+      : 'اكتب أيام تجديد صح.') + '</p>' +
+    '<button class="btn gold sm" ' + (busy || !REAL.subscriptionsReady ? 'disabled ' : '') +
+      A('realSubRenew', type, id) + '>جدّد وافتح الحساب</button></div></div>';
+}
+function subPersonCardHtml(type, person, manage){
+  const sub = currentSubscription(type, person.id);
+  const info = subInfo(sub);
+  const key = subKey(type, person.id);
+  return '<article class="card subCard"><div class="row">' +
+    redDotHtml(info.urgent ? 1 : 0, info.label, true) +
+    '<div style="flex:1;min-width:140px"><h3 style="margin:0">' + esc(person.name) + '</h3>' +
+    '<span class="small">' + esc(person.hint || '') + '</span></div>' + subStatusTag(info) + '</div>' +
+    subDetailsHtml(sub, info) +
+    (manage ? '<div class="row" style="margin-top:12px"><button class="btn sm pri" ' +
+      A('realSubOpen', type, person.id) + '>' +
+      (REAL.subOpenFor === key ? 'اقفل إدارة الاشتراك' : 'إدارة / تجديد الاشتراك') + '</button></div>' +
+      subManageHtml(type, person.id, person.name) : '') + '</article>';
+}
+function subscriptionsSetupHtml(){
+  return REAL.subscriptionsReady ? '' :
+    '<div class="noteBox" style="margin-bottom:12px"><b>الاشتراكات جاهزة محليًا ومش مفعلة على قاعدة البيانات لسه.</b> ' +
+    esc(REAL.subscriptionsError) + '</div>';
+}
+function coachSubscriptionsHtml(){
+  const own = REAL.profile && REAL.profile.role === 'coach'
+    ? '<h3 style="margin:14px 0 8px">اشتراكك كمدرب</h3>' +
+      subPersonCardHtml('coach', {id:REAL.profile.id, name:REAL.profile.display_name,
+        hint:'الماستر هو اللي يجدد لك بعد الدفع خارج التطبيق'}, false)
+    : '';
+  const cards = (trainees || []).length
+    ? '<div class="subGrid">' + trainees.map(t => subPersonCardHtml('trainee',
+        {id:t.id, name:t.name, hint:(t.username ? t.username + ' • ' : '') + t.goal}, true)).join('') + '</div>'
+    : '<section class="card"><p class="sub" style="margin:0">لسه مفيش متدربين مرتبطين بيك عشان تحدد اشتراكاتهم.</p></section>';
+  return '<div id="dash-subscriptions">' +
+    secHead(3, 'الاشتراكات', 'حدّد مدة كل متدرب بالأيام، وشوف المتبقي والمنتهي والقريب من الانتهاء. المنتهي أو الموقوف حسابه مقفول لحد ما تجدد له يدويًا.', 'dash-subscriptions-head') +
+    subscriptionsSetupHtml() + own +
+    '<h3 style="margin:14px 0 8px">اشتراكات متدربينك</h3>' + cards + '</div>';
+}
+function masterSubscriptionsHtml(){
+  const coaches = (REAL.masterCoaches || []).filter(c => c.role === 'coach');
+  const summaryByCoach = {};
+  (REAL.masterSubSummary || []).forEach(r => { summaryByCoach[r.coach_id] = r; });
+  const cards = coaches.length
+    ? '<div class="subGrid">' + coaches.map(c => {
+        const s = summaryByCoach[c.id];
+        const hint = (c.username || c.email || '') +
+          (s ? ' • متدربينه: ' + s.active_count + ' نشط، ' + s.expiring_soon_count +
+            ' قرب ينتهي، ' + s.expired_count + ' منتهي، ' + s.paused_count +
+            ' موقوف، ' + s.no_subscription_count + ' من غير اشتراك' : '');
+        return subPersonCardHtml('coach', {id:c.id, name:c.display_name, hint}, true);
+      }).join('') + '</div>'
+    : '<section class="card"><p class="sub" style="margin:0">لسه مفيش مدربين عشان تحدد اشتراكاتهم.</p></section>';
+  return '<div id="master-subscriptions">' +
+    secHead(2, 'اشتراكات المدربين', 'انت بس اللي تحدد وتجدد اشتراك كل مدرب بعد ما يدفع لك خارج التطبيق. المدرب المنتهي أو الموقوف مقفول عن لوحته ومتدربينه لحد التجديد. ملخص متدربي كل مدرب أعداد بس من غير تفاصيلهم.', 'master-subscriptions-head') +
+    subscriptionsSetupHtml() + cards + '</div>';
+}
+function traineeSubscriptionHtml(t){
+  if(!t) return '';
+  const previewByCoach = S.account && S.account.role === 'coach';
+  return '<div id="tr-subscription">' +
+    secHead(1, 'اشتراكك', previewByCoach
+      ? 'دي حالة اشتراك المتدرب زي ما هيشوفها. التجديد يدوي معاك بعد الاتفاق خارج التطبيق.'
+      : 'حالة اشتراكك والمتبقي. لو انتهى أو اتوقف، الحساب هيتقفل لحد ما تجدد مع الكوتش.', 'tr-subscription-head') +
+    subscriptionsSetupHtml() +
+    subPersonCardHtml('trainee', {id:t.id, name:t.name,
+      hint:previewByCoach ? 'معاينة المدرب لشاشة المتدرب' : 'اشتراكك انت بس'}, false) + '</div>';
+}
+async function saveSubscriptionPeriod(type, id, period, extra){
+  if(!REAL.subscriptionsReady){
+    toast(REAL.subscriptionsError || 'الاشتراكات لسه محتاجة تفعيل قاعدة البيانات عند الرفع');
+    return false;
+  }
+  const cur = currentSubscription(type, id);
+  const payload = Object.assign({}, period, extra || {});
+  let res;
+  if(cur && payload.forceInsert && cur.status !== 'closed'){
+    // Close the expired open period first so the one-open-period index
+    // allows the renewal row while preserving history.
+    const closeRes = await REAL.sb.from('subscriptions')
+      .update({status:'closed', paused_at:null}).eq('id', cur.id);
+    if(closeRes.error) throw closeRes.error;
+  }
+  if(cur && (cur.status === 'active' || cur.status === 'paused') && !payload.forceInsert){
+    delete payload.forceInsert;
+    res = await REAL.sb.from('subscriptions').update(payload).eq('id', cur.id);
+  }else{
+    delete payload.forceInsert;
+    res = await REAL.sb.from('subscriptions').insert(Object.assign({
+      subject_type:type, subject_id:id, manager_id:REAL.profile.id,
+      status:'active', paused_at:null
+    }, payload));
+  }
+  if(res.error) throw res.error;
+  await loadSubscriptions();
+  return true;
+}
+async function handleSubscriptionAction(type, id, mode){
+  const key = subKey(type, id);
+  const d = subDraftFor(type, id);
+  const cur = currentSubscription(type, id);
+  REAL.subBusy = key; render();
+  try{
+    if(mode === 'save'){
+      const period = subPeriod(d.start, d.days);
+      if(!period) throw {message:'اكتب تاريخ بداية ومدة صح من 1 لـ 3650 يوم.'};
+      await saveSubscriptionPeriod(type, id, period,
+        {plan_name:String(d.plan || '').trim() || null,
+         note:String(d.note || '').trim() || null, status:'active', paused_at:null,
+         forceInsert:!!(cur && subInfo(cur).state === 'expired')});
+      toast('اتحفظ الاشتراك ✓ ينتهي ' + fmtSubDate(period.ends_on) + ' والحساب مفتوح');
+    }else if(mode === 'renew'){
+      const renewal = subRenewal(cur, d.renewDays, d.renewMode);
+      if(!renewal) throw {message:'اكتب أيام تجديد صح من 1 لـ 3650 يوم.'};
+      const expired = cur && subInfo(cur).state === 'expired';
+      await saveSubscriptionPeriod(type, id, renewal,
+        {plan_name:String(d.plan || '').trim() || (cur && cur.plan_name) || null,
+         note:String(d.note || '').trim() || (cur && cur.note) || null,
+         forceInsert:!!expired});
+      toast('اتجدد الاشتراك واتفتح الحساب فورًا ✓ ينتهي ' + fmtSubDate(renewal.ends_on));
+    }else if(mode === 'pauseToggle'){
+      const info = subInfo(cur);
+      const period = info.state === 'paused' ? subResumePeriod(cur) : subPausePeriod(cur);
+      if(!period) throw {message:'الاشتراك ده ما ينفعش يتوقف أو يتفعّل في حالته الحالية.'};
+      await saveSubscriptionPeriod(type, id, period, {});
+      toast(info.state === 'paused'
+        ? 'اتفعّل الاشتراك واتفتح الحساب ✓ ينتهي ' + fmtSubDate(period.ends_on)
+        : 'اتوقف الاشتراك واتقفل الحساب، والأيام المتبقية محفوظة');
+    }
+    REAL.subBusy = ''; render();
+  }catch(err){
+    REAL.subBusy = '';
+    toast(subscriptionMissingTable(err)
+      ? 'الاشتراكات لسه محتاجة تفعيل قاعدة البيانات عند الرفع — مفيش حاجة اتحفظت.'
+      : errAr(err, 'coach'));
+    render();
+  }
+}
+function followupBadgeCount(){
+  if(!REAL.profile || !S.account) return 0;
+  if(S.mode === 'trainee' && S.account.role === 'coach'){
+    const t = trainees.find(x => x.id === S.selTrainee) || trainees[0];
+    if(!t) return 0;
+    const info = subInfo(currentSubscription('trainee', t.id));
+    return (dashIrregularity(t).irregular ? 1 : 0) + (info.urgent ? 1 : 0);
+  }
+  if(isMasterProfile(REAL.profile)){
+    const counts = masterPendingCounts(REAL.masterCoaches || []);
+    const coachSubAlerts = (REAL.masterCoaches || []).filter(c => c.role === 'coach')
+      .filter(c => subInfo(currentSubscription('coach', c.id)).urgent).length;
+    const metrics = dashCoachMetrics();
+    return counts.pendingCoaches + counts.pendingDevices + coachSubAlerts +
+      metrics.irregularTrainees + metrics.subscriptionAlerts;
+  }
+  if(isCoachLikeProfile(REAL.profile)){
+    const metrics = dashCoachMetrics();
+    return metrics.irregularTrainees + metrics.subscriptionAlerts +
+      (REAL.pendingDevices || []).length;
+  }
+  const t = trainees[0];
+  if(!t) return 0;
+  const info = subInfo(currentSubscription('trainee', t.id));
+  return (info.urgent || info.soon ? 1 : 0) + (dashIrregularity(t).irregular ? 1 : 0);
+}
+function traineeAlertInfo(id){
+  const t = (trainees || []).find(x => x.id === id);
+  if(!t) return null;
+  const irregularity = dashIrregularity(t);
+  const info = subInfo(currentSubscription('trainee', id));
+  return {irregularity, subscription:info,
+    count:(irregularity.irregular ? 1 : 0) + (info.urgent ? 1 : 0)};
+}
+function dashFollowupEntryHtml(kind, trainee){
+  let title = 'قسم المتابعة', text = '', tag = '';
+  if(kind === 'master'){
+    const counts = masterPendingCounts(REAL.masterCoaches || []);
+    const metrics = dashCoachMetrics();
+    title = 'المتابعة — المدربين ومتدربينك';
+    text = 'Pipeline المدربين وطلبات الحسابات والأجهزة، وPipeline متدربينك وتنبيهاتهم وشارتاتهم، كلها في خانة لوحدها.';
+    tag = (counts.pendingCoaches + counts.pendingDevices) + ' طلب مدرب • ' +
+      metrics.irregularTrainees + ' متدرب غير منتظم • ' + metrics.followUps + ' متابعة';
+  }else if(kind === 'coach'){
+    const metrics = dashCoachMetrics();
+    title = 'المتابعة — متدربينك والشارتات';
+    text = 'Pipeline المراحل وتنبيهات التمرين والـcheck-in والأجهزة والوزن، وشارتات الالتزام والحجم والوزن والسعرات في خانة لوحدها.';
+    tag = metrics.irregularTrainees + ' غير منتظم • ' + metrics.followUps + ' متابعة مستحقة' +
+      (metrics.urgentFollowUps ? ' • ' + metrics.urgentFollowUps + ' عاجلة' : '');
+  }else{
+    const t = trainee || trainees[0];
+    const weekDone = t ? (t.weekDone || []).filter(Boolean).length : 0;
+    const weekTarget = t ? Math.max(1, Number(t.days) || 1) : 1;
+    title = 'المتابعة — تقدمك وشارتاتك';
+    text = 'إنجاز الأسبوع والاستمرارية وشارت الوزن وحجم التدريب والسعرات والماكروز في خانة لوحدها.';
+    tag = 'أنجزت ' + weekDone + ' من ' + weekTarget + ' أيام الأسبوع ده';
+  }
+  return '<section class="card hero" style="margin-bottom:12px"><div class="row">' +
+    '<span class="kpiIco" style="width:46px;height:46px;border-radius:16px;font-size:22px">↗</span>' +
+    '<div style="flex:1;min-width:170px"><h2 style="margin:0">' + title + '</h2>' +
+    '<p class="sub" style="margin:3px 0 0">' + text + '</p></div>' +
+    '<span class="tag y">' + tag + '</span>' +
+    '<button class="btn pri" ' + A('go', 'followup') + '>افتح قسم المتابعة</button></div></section>';
+}
+function vFollowupHtml(){
+  if(S.mode === 'trainee' && trainees.length){
+    const preview = trainees.find(x => x.id === S.selTrainee) || trainees[0];
+    return '<div id="followup-top">' + dashTraineeDashboardHtml(preview) + '</div>';
+  }
+  if(REAL.profile && isCoachLikeProfile(REAL.profile)){
+    return '<div id="followup-top">' +
+      (isMasterProfile(REAL.profile) ? dashMasterDashboardHtml() : '') +
+      dashCoachDashboardHtml() + '</div>';
+  }
+  if(REAL.profile && REAL.profile.role === 'trainee'){
+    if(REAL.needsInvite)
+      return '<div id="followup-top"><section class="card waitCard"><h2>المتابعة هتظهر بعد ربط حسابك بمدرب</h2>' +
+        '<p class="sub">أول ما مدربك يربط حسابك وينشر برنامجك، إنجازك وشارتاتك ومتابعتك هيظهروا هنا.</p>' +
+        '<button class="btn pri" style="margin-top:14px" ' + A('realRefresh') + '>تحديث البيانات</button></section></div>';
+    const t = trainees.find(x => x.id === S.selTrainee) || trainees[0] || null;
+    return '<div id="followup-top">' + (t ? dashTraineeDashboardHtml(t) :
+      '<section class="card waitCard"><h2>لسه مفيش بيانات متابعة</h2><p class="sub">حدّث البيانات بعد ما مدربك ينشر برنامجك.</p></section>') + '</div>';
+  }
+  return '<section class="card waitCard"><h2>سجل دخولك الأول</h2><p class="sub">قسم المتابعة بيظهر لحساب الماستر أو المدرب أو المتدرب بعد الدخول.</p></section>';
+}
+
 /* ---------- account settings: set/change password ---------- */
 function accountSettingsHtml(){
   if(!REAL.profile || !REAL.user) return '';
@@ -2208,14 +3327,17 @@ function accountSettingsHtml(){
 const _vDashReal = vDash;
 vDash = function(){
   if(!(REAL.profile && isCoachLikeProfile(REAL.profile))) return _vDashReal();
-  return pendingDevicesHtml() +
+  return '<div id="dash-devices">' + pendingDevicesHtml() + '</div>' +
     (REAL.adminError ? '<div class="errBox">' + esc(REAL.adminError) + '</div>' : '') +
-    _vDashReal() + accountSettingsHtml();
+    dashFollowupEntryHtml(isMasterProfile(REAL.profile) ? 'master' : 'coach') + _vDashReal() + accountSettingsHtml();
 };
 const _vTraineeSettings = vTrainee;
 vTrainee = function(){
   const html = _vTraineeSettings();
-  return html + (REAL.profile && REAL.profile.role === 'trainee' ? accountSettingsHtml() : '');
+  const t = trainees.find(x => x.id === S.selTrainee) || trainees[0] || null;
+  const dashboard = t && !(REAL.profile && REAL.profile.role === 'trainee' && REAL.needsInvite)
+    ? dashFollowupEntryHtml('trainee', t) : '';
+  return dashboard + html + (REAL.profile && REAL.profile.role === 'trainee' ? accountSettingsHtml() : '');
 };
 const _vTDetailReal = vTDetail;
 vTDetail = function(){
@@ -2736,6 +3858,39 @@ Object.assign(ACTIONS, {
     input.focus();
   },
   realSaveProfile: async () => { if(await saveProfile(null)) loadAccount(true); },
+  realSubOpen: (el, type, id) => {
+    const key = subKey(type, id);
+    REAL.subOpenFor = REAL.subOpenFor === key ? null : key;
+    if(REAL.subOpenFor) subDraftFor(type, id);
+    render();
+  },
+  realSubDraft: (el, type, id, field) => {
+    const d = subDraftFor(type, id);
+    d[field] = field === 'days' || field === 'renewDays' ? Number(el.value) : el.value;
+    if(field === 'plan' || field === 'note') return;
+    const pos = el.selectionStart;
+    render();
+    const next = document.querySelector('.subManage [data-sub-field="' + field + '"]');
+    if(next){ next.focus(); try{ next.setSelectionRange(pos, pos); }catch(e){} }
+  },
+  realSubDraftValue: (el, type, id, field, value) => {
+    subDraftFor(type, id)[field] = value;
+    render();
+  },
+  realSubQuick: (el, type, id, field, days) => {
+    subDraftFor(type, id)[field] = Number(days);
+    render();
+  },
+  realSubSave: (el, type, id) => handleSubscriptionAction(type, id, 'save'),
+  realSubRenew: (el, type, id) => handleSubscriptionAction(type, id, 'renew'),
+  realSubPauseToggle: (el, type, id) => handleSubscriptionAction(type, id, 'pauseToggle'),
+  realDashSearch: (el) => {
+    REAL.dashboardSearch = el.value;
+    const pos = el.selectionStart;
+    render();
+    const next = document.getElementById('dashSearch');
+    if(next){ next.focus(); try{ next.setSelectionRange(pos, pos); }catch(e){} }
+  },
   realLogout: () => logout(),
   realRefresh: () => { captureAllDrafts(); return loadAccount(true); },
   realRedeemManual: async () => {
@@ -2796,6 +3951,12 @@ document.addEventListener('keydown', function(e){
 /* ---------- master screen routing ---------- */
 const _renderReal = render;
 render = function(){
+  if(S.account && S.screen === 'followup'){
+    renderRail();
+    const app = document.getElementById('app');
+    app.innerHTML = pilotBanner() + vFollowupHtml();
+    return;
+  }
   if(S.account && S.account.isMaster && S.screen === 'master'){
     renderRail();
     const app = document.getElementById('app');
@@ -2810,6 +3971,11 @@ trainees = [];
 S.account = null; S.selTrainee = null; S.aiTrainee = null;
 S.coachProfile = {name:'', contact:'', whatsapp:''};
 window.__GYMK_REAL_READY__ = true;
+window.GYMK_DASHBOARD = {dashCoachMetrics, dashTraineeStage, dashCoachAlerts, dashDailySeries, dashWeeklyVolume, dashWeightPoints, dashWeightStalled, dashStreak, dashIrregularity, followupBadgeCount, traineeAlertInfo};
+window.GYMK_FOLLOWUP_BADGE = followupBadgeCount;
+window.GYMK_TRAINEE_ALERT = traineeAlertInfo;
+window.GYMK_SUBSCRIPTIONS = {subDateKey, subAddDays, subDiffDays, subPeriod, subInfo,
+  subRenewal, subPausePeriod, subResumePeriod, currentSubscription, ownSubscriptionLock};
 window.GYMK_CRED = {normalizeUsername, usernameError, internalEmail, isInternalEmail,
   normalizeCoachInviteCode, coachInviteCodeError, coachLoginIdentifier,
   coachInviteLink, coachInviteMessage, egyptianWhatsApp,
