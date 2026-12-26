@@ -2684,7 +2684,7 @@ function dashBarChart(series, valueKey, unit, emptyText){
   const max = Math.max.apply(null, values.concat([1]));
   const w = 640, h = 210, base = 174, top = 24, slot = w / Math.max(1, series.length);
   const barW = Math.min(42, slot * 0.58);
-  let bars = '<line x1="8" y1="' + base + '" x2="' + (w - 8) + '" y2="' + base + '" stroke="rgba(255,205,170,.28)" stroke-width="1"/>';
+  let bars = '<line x1="8" y1="' + base + '" x2="' + (w - 8) + '" y2="' + base + '" stroke="rgba(196,181,253,.28)" stroke-width="1"/>';
   series.forEach((point, i) => {
     const value = Number(point[valueKey]) || 0;
     const bh = Math.max(4, (base - top) * value / max);
@@ -2700,7 +2700,7 @@ function dashBarChart(series, valueKey, unit, emptyText){
   });
   return '<svg class="chartSvg" viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="شارت أعمدة">' +
     '<defs><linearGradient id="dashBarGrad" x1="0" y1="0" x2="0" y2="1">' +
-    '<stop offset="0%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#ea580c"/></linearGradient></defs>' + bars + '</svg>';
+    '<stop offset="0%" stop-color="#a78bfa"/><stop offset="100%" stop-color="#6d28d9"/></linearGradient></defs>' + bars + '</svg>';
 }
 function dashLineChart(points, unit, emptyText){
   const clean = (points || []).filter(p => p && isFinite(Number(p.value)));
@@ -2718,15 +2718,15 @@ function dashLineChart(points, unit, emptyText){
   clean.forEach((p, i) => {
     if(clean.length > 14 && i % Math.ceil(clean.length / 12) !== 0 && i !== clean.length - 1) return;
     dots += '<circle cx="' + x(i).toFixed(1) + '" cy="' + y(Number(p.value)).toFixed(1) +
-      '" r="5" fill="#fff7ed" stroke="#f97316" stroke-width="3"><title>' +
+      '" r="5" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="3"><title>' +
       esc(p.date.toLocaleDateString('ar-EG') + ': ' + p.value + ' ' + unit) + '</title></circle>';
   });
   const first = clean[0], last = clean[clean.length - 1];
   return '<svg class="chartSvg" viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="شارت خطي">' +
     '<defs><linearGradient id="dashAreaGrad" x1="0" y1="0" x2="0" y2="1">' +
-    '<stop offset="0%" stop-color="rgba(249,115,22,.42)"/><stop offset="100%" stop-color="rgba(249,115,22,.02)"/></linearGradient></defs>' +
-    '<line x1="' + left + '" y1="' + base + '" x2="' + (w - right) + '" y2="' + base + '" stroke="rgba(255,205,170,.28)"/>' +
-    '<path d="' + area + '" fill="url(#dashAreaGrad)"/><path d="' + path + '" fill="none" stroke="#fb923c" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<stop offset="0%" stop-color="rgba(139,92,246,.42)"/><stop offset="100%" stop-color="rgba(139,92,246,.02)"/></linearGradient></defs>' +
+    '<line x1="' + left + '" y1="' + base + '" x2="' + (w - right) + '" y2="' + base + '" stroke="rgba(196,181,253,.28)"/>' +
+    '<path d="' + area + '" fill="url(#dashAreaGrad)"/><path d="' + path + '" fill="none" stroke="#a78bfa" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>' +
     dots +
     '<text x="' + left + '" y="202" fill="#e7c9b4" font-size="12" font-weight="700">' + esc(first.date.toLocaleDateString('ar-EG', {day:'numeric', month:'short'})) + ' • ' + first.value + ' ' + unit + '</text>' +
     '<text x="' + (w - right) + '" y="202" text-anchor="end" fill="#fff8f1" font-size="12" font-weight="900">' + esc(last.date.toLocaleDateString('ar-EG', {day:'numeric', month:'short'})) + ' • ' + last.value + ' ' + unit + '</text></svg>';
