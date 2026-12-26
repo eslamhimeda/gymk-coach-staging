@@ -351,6 +351,32 @@ input,select,textarea{max-width:100%;min-width:0}
 .credSuccess .inviteCodeBig{flex:1 1 180px}
 .legacyInvite summary{cursor:pointer;font-weight:800;color:var(--mut);padding:8px 0}
 @media(max-width:600px){.deviceRow .row{flex:1 1 100%}.deviceRow .row>.btn{flex:1 1 130px}}
+/* in-page confirmation modal: replaces browser-native dialogs */
+body.gymkConfirmOpen{overflow:hidden}
+.gymkConfirmBackdrop{position:fixed;inset:0;z-index:120;display:grid;place-items:center;
+ padding:max(14px,env(safe-area-inset-top,0px)) 14px max(14px,env(safe-area-inset-bottom,0px));
+ background:rgba(3,5,18,.76);backdrop-filter:blur(7px);animation:fade .18s ease;overflow-y:auto}
+.gymkConfirmDialog{width:min(440px,100%);max-width:100%;min-width:0;max-height:calc(100dvh - 28px);overflow-y:auto;
+ direction:rtl;text-align:right;padding:22px 18px 18px;border-radius:26px;color:var(--txt);
+ background:linear-gradient(160deg,rgba(49,39,112,.97),rgba(13,17,48,.98) 58%,rgba(8,11,34,.99));
+ border:1px solid rgba(196,181,253,.48);
+ box-shadow:0 28px 80px rgba(0,0,0,.68),0 0 42px rgba(139,92,246,.34),inset 1px 0 0 rgba(255,255,255,.12);
+ animation:gymkConfirmIn .22s cubic-bezier(.22,1,.36,1)}
+@keyframes gymkConfirmIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
+.gymkConfirmIcon{width:48px;height:48px;display:grid;place-items:center;border-radius:17px;margin-bottom:13px;
+ font-size:24px;font-weight:900;color:#fff;background:linear-gradient(135deg,var(--vio),var(--vio2));
+ box-shadow:0 10px 26px rgba(139,92,246,.45)}
+.gymkConfirmDialog.danger .gymkConfirmIcon{background:linear-gradient(135deg,#f59e0b,#e11d48);
+ box-shadow:0 10px 26px rgba(225,29,72,.38)}
+.gymkConfirmTitle{margin:0 0 8px;font-size:19px;line-height:1.55;font-weight:900;color:#fff;overflow-wrap:anywhere}
+.gymkConfirmMessage{margin:0;color:#e9e4ff;font-size:14.5px;line-height:1.9;overflow-wrap:anywhere;white-space:pre-line}
+.gymkConfirmActions{display:flex;flex-wrap:wrap;gap:9px;margin-top:20px}
+.gymkConfirmActions .btn{flex:1 1 132px;min-width:0;min-height:48px;padding:11px 14px;font-size:14px}
+.gymkConfirmActions .btn.dangerAction{background:linear-gradient(135deg,#e11d48,#9f1239);border-color:transparent;color:#fff;
+ box-shadow:0 9px 24px rgba(225,29,72,.38)}
+.gymkConfirmActions .btn:disabled{opacity:.55;cursor:not-allowed;transform:none}
+@media(max-width:390px){.gymkConfirmBackdrop{padding-inline:12px}.gymkConfirmDialog{padding:19px 15px 15px;border-radius:23px}
+ .gymkConfirmActions .btn{flex-basis:124px;padding-inline:10px}}
 </style>
 </head>
 <body>

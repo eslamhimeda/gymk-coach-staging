@@ -35,6 +35,136 @@ const REAL = {
 };
 REAL.authRole = REAL.inviteToken ? 'trainee' : 'coach';
 
+/* ---------- in-page confirmation modal ---------- */
+/* Native browser dialogs are intentionally not used: this Arabic RTL modal
+   works the same on phones and in embedded/automated browsers. Identical
+   pending requests share one promise, so a double tap cannot run an action
+   twice. Distinct requests queue and are shown one at a time. */
+const confirmQueue = [];
+const confirmPendingByKey = new Map();
+let confirmModalOpen = false;
+let confirmModalSeq = 0;
+function askConfirm(message, options){
+  const opts = options || {};
+  const text = String(message || '');
+  const confirmLabel = String(opts.confirmLabel || 'تأكيد');
+  const cancelLabel = String(opts.cancelLabel || 'إلغاء');
+  const danger = !!opts.danger;
+  const key = [text, confirmLabel, cancelLabel, danger ? 'danger' : 'normal'].join('\u0000');
+  if(confirmPendingByKey.has(key)) return confirmPendingByKey.get(key);
+  const promise = new Promise(resolve => {
+    confirmQueue.push({message:text, title:String(opts.title || 'تأكد قبل ما تكمل'),
+      confirmLabel, cancelLabel, danger, resolve});
+    showNextConfirmModal();
+  });
+  confirmPendingByKey.set(key, promise);
+  promise.then(() => {
+    if(confirmPendingByKey.get(key) === promise) confirmPendingByKey.delete(key);
+  });
+  return promise;
+}
+function showNextConfirmModal(){
+  if(confirmModalOpen || !confirmQueue.length) return;
+  confirmModalOpen = true;
+  const req = confirmQueue.shift();
+  const seq = ++confirmModalSeq;
+  const previousFocus = document.activeElement;
+  const previousOverflow = document.body.style.overflow;
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'gymkConfirmBackdrop';
+  const dialog = document.createElement('section');
+  dialog.className = 'gymkConfirmDialog' + (req.danger ? ' danger' : '');
+  dialog.setAttribute('role', 'alertdialog');
+  dialog.setAttribute('aria-modal', 'true');
+  dialog.setAttribute('aria-labelledby', 'gymkConfirmTitle-' + seq);
+  dialog.setAttribute('aria-describedby', 'gymkConfirmMessage-' + seq);
+  dialog.setAttribute('dir', 'rtl');
+  dialog.setAttribute('lang', 'ar');
+
+  const icon = document.createElement('div');
+  icon.className = 'gymkConfirmIcon';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = '!';
+  const title = document.createElement('h2');
+  title.className = 'gymkConfirmTitle';
+  title.id = 'gymkConfirmTitle-' + seq;
+  title.textContent = req.title;
+  const message = document.createElement('p');
+  message.className = 'gymkConfirmMessage';
+  message.id = 'gymkConfirmMessage-' + seq;
+  message.textContent = req.message;
+
+  const actions = document.createElement('div');
+  actions.className = 'gymkConfirmActions';
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.className = 'btn ' + (req.danger ? 'dangerAction' : 'pri');
+  confirmBtn.textContent = req.confirmLabel;
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'btn ghost';
+  cancelBtn.textContent = req.cancelLabel;
+  actions.appendChild(confirmBtn);
+  actions.appendChild(cancelBtn);
+  dialog.appendChild(icon);
+  dialog.appendChild(title);
+  dialog.appendChild(message);
+  dialog.appendChild(actions);
+  backdrop.appendChild(dialog);
+
+  let settled = false;
+  function finish(value){
+    if(settled) return;
+    settled = true;
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    document.removeEventListener('keydown', onKeyDown, true);
+    backdrop.remove();
+    document.body.classList.remove('gymkConfirmOpen');
+    document.body.style.overflow = previousOverflow;
+    confirmModalOpen = false;
+    if(previousFocus && document.body.contains(previousFocus) &&
+       typeof previousFocus.focus === 'function'){
+      try{ previousFocus.focus({preventScroll:true}); }catch(e){ previousFocus.focus(); }
+    }
+    req.resolve(!!value);
+    showNextConfirmModal();
+  }
+  function onKeyDown(event){
+    if(event.key === 'Escape'){
+      event.preventDefault();
+      event.stopPropagation();
+      finish(false);
+      return;
+    }
+    if(event.key !== 'Tab') return;
+    const focusable = [confirmBtn, cancelBtn].filter(btn => !btn.disabled);
+    if(!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if(event.shiftKey && document.activeElement === first){
+      event.preventDefault(); last.focus();
+    }else if(!event.shiftKey && document.activeElement === last){
+      event.preventDefault(); first.focus();
+    }else if(focusable.indexOf(document.activeElement) < 0){
+      event.preventDefault(); (req.danger ? cancelBtn : confirmBtn).focus();
+    }
+  }
+  confirmBtn.addEventListener('click', () => finish(true));
+  cancelBtn.addEventListener('click', () => finish(false));
+  backdrop.addEventListener('pointerdown', event => {
+    if(event.target === backdrop) finish(false);
+  });
+  document.addEventListener('keydown', onKeyDown, true);
+  document.body.classList.add('gymkConfirmOpen');
+  document.body.style.overflow = 'hidden';
+  document.body.appendChild(backdrop);
+  const initialFocus = req.danger ? cancelBtn : confirmBtn;
+  if(typeof requestAnimationFrame === 'function') requestAnimationFrame(() => initialFocus.focus());
+  else setTimeout(() => initialFocus.focus(), 0);
+}
+/* ---------- end in-page confirmation modal ---------- */
 
 /* ---------- device identity (persistent per browser) ---------- */
 function newUuid(){
@@ -1324,7 +1454,7 @@ async function resetTraineePassword(id){
   const temp = String(REAL.resetDraft[id] || '');
   const pErr = validateNewPassword(temp, null);
   if(pErr){ REAL.adminError = 'كلمة السر المؤقتة الجديدة: ' + pErr + ' أو دوس «ولّد كلمة سر قوية».'; render(); return; }
-  if(!confirm('تعمل كلمة سر مؤقتة جديدة لـ ' + t.name + '؟ كلمة السر الحالية هتقف، وأول دخول بالجديدة هيطلب منه يغيّرها.')) return;
+  if(!(await askConfirm('تعمل كلمة سر مؤقتة جديدة لـ ' + t.name + '؟ كلمة السر الحالية هتقف، وأول دخول بالجديدة هيطلب منه يغيّرها.', {confirmLabel:'اعمل كلمة سر جديدة', danger:true}))) return;
   await adminAction('reset-' + id, async () => {
     const data = await invokeAdmin({action:'reset_trainee_password', trainee_id: id, temp_password: temp});
     REAL.credSuccess = {kind:'reset', name: t.name, username: t.username || '', tempPassword: temp,
@@ -1337,7 +1467,7 @@ async function resetTraineePassword(id){
 async function setTraineeAccess(id, disabled){
   const t = trainees.find(x => x.id === id);
   if(!t) return;
-  if(disabled && !confirm('توقف دخول ' + t.name + '؟ مش هيقدر يدخل حسابه ولا يشوف برنامجه لحد ما تفعّله تاني. بياناته وتسجيلاته هتفضل محفوظة.')) return;
+  if(disabled && !(await askConfirm('توقف دخول ' + t.name + '؟ مش هيقدر يدخل حسابه ولا يشوف برنامجه لحد ما تفعّله تاني. بياناته وتسجيلاته هتفضل محفوظة.', {confirmLabel:'وقف الدخول', danger:true}))) return;
   await adminAction('access-' + id,
     () => invokeAdmin({action:'set_trainee_access', trainee_id: id, disabled: !!disabled}),
     disabled ? 'اتوقف دخول ' + t.name + ' — تقدر تفعّله تاني من كارت حسابه'
@@ -1346,8 +1476,8 @@ async function setTraineeAccess(id, disabled){
 async function deviceAction(action, rowId, traineeId){
   const t = trainees.find(x => x.id === traineeId);
   const who = t ? t.name : 'المتدرب';
-  if(action === 'reject_device' && !confirm('ترفض جهاز ' + who + ' ده؟ مش هيقدر يدخل منه، ولو ده موبايله فعلًا هيحتاج يوافق عليه من جديد.')) return;
-  if(action === 'revoke_device' && !confirm('تلغي موافقة جهاز ' + who + ' ده؟ هيتوقف دخوله من الجهاز ده لحد ما توافق عليه تاني.')) return;
+  if(action === 'reject_device' && !(await askConfirm('ترفض جهاز ' + who + ' ده؟ مش هيقدر يدخل منه، ولو ده موبايله فعلًا هيحتاج يوافق عليه من جديد.', {confirmLabel:'ارفض الجهاز', danger:true}))) return;
+  if(action === 'revoke_device' && !(await askConfirm('تلغي موافقة جهاز ' + who + ' ده؟ هيتوقف دخوله من الجهاز ده لحد ما توافق عليه تاني.', {confirmLabel:'الغي الموافقة', danger:true}))) return;
   const msgs = {approve_device:'اتوافق على جهاز ' + who + ' ✓ يقدر يدخل ويشوف برنامجه',
     reject_device:'اترفض جهاز ' + who, revoke_device:'اتلغت موافقة جهاز ' + who};
   await adminAction(action + '-' + rowId,
@@ -1686,20 +1816,20 @@ async function masterAction(key, body, successMsg, after){
 }
 async function approveCoachAccount(id){
   const c = (REAL.masterCoaches || []).find(x => x.id === id);
-  if(!confirm('توافق على حساب المدرب ' + (c ? c.display_name : '') + ' وجهازه الأول؟ بعدها يقدر يدخل لوحته من الجهاز ده ويعمل حسابات متدربين.')) return;
+  if(!(await askConfirm('توافق على حساب المدرب ' + (c ? c.display_name : '') + ' وجهازه الأول؟ بعدها يقدر يدخل لوحته من الجهاز ده ويعمل حسابات متدربين.', {confirmLabel:'وافق على الحساب والجهاز'}))) return;
   await masterAction('master-approve-' + id,
     {action:'approve_coach', coach_id:id, approve_first_device:true},
     'اتوافق على حساب المدرب وجهازه الأول ✓');
 }
 async function rejectCoachAccount(id){
   const c = (REAL.masterCoaches || []).find(x => x.id === id);
-  if(!confirm('ترفض طلب حساب المدرب ' + (c ? c.display_name : '') + '؟ مش هيقدر يدخل لوحة المدرب.')) return;
+  if(!(await askConfirm('ترفض طلب حساب المدرب ' + (c ? c.display_name : '') + '؟ مش هيقدر يدخل لوحة المدرب.', {confirmLabel:'ارفض الطلب', danger:true}))) return;
   await masterAction('master-reject-' + id,
     {action:'reject_coach', coach_id:id}, 'اترفض طلب حساب المدرب');
 }
 async function setCoachAccessMaster(id, disabled){
   const c = (REAL.masterCoaches || []).find(x => x.id === id);
-  if(disabled && !confirm('توقف حساب المدرب ' + (c ? c.display_name : '') + '؟ جلساته هتقف ومش هيقدر يدخل لوحته لحد ما تفعّله تاني. بياناته ومتدربينه محفوظة.')) return;
+  if(disabled && !(await askConfirm('توقف حساب المدرب ' + (c ? c.display_name : '') + '؟ جلساته هتقف ومش هيقدر يدخل لوحته لحد ما تفعّله تاني. بياناته ومتدربينه محفوظة.', {confirmLabel:'وقف الحساب', danger:true}))) return;
   await masterAction('master-access-' + id,
     {action:'set_coach_access', coach_id:id, disabled:!!disabled},
     disabled ? 'اتوقف حساب المدرب' : 'اتفعّل حساب المدرب تاني ✓');
@@ -1714,7 +1844,12 @@ async function masterCoachDeviceAction(action, rowId, mode){
     confirmMsg = 'ترفض طلب جهاز المدرب ده؟ مش هيقدر يدخل منه.';
   else if(action === 'revoke_coach_device')
     confirmMsg = 'تلغي موافقة جهاز المدرب ده؟ هيتوقف دخوله منه لحد ما توافق عليه تاني.';
-  if(confirmMsg && !confirm(confirmMsg)) return;
+  const confirmOptions = action === 'approve_coach_device'
+    ? {confirmLabel: mode === 'extra' ? 'وافق كجهاز إضافي' : 'وافق كجهاز بديل'}
+    : action === 'reject_coach_device'
+      ? {confirmLabel:'ارفض الجهاز', danger:true}
+      : {confirmLabel:'الغي الموافقة', danger:true};
+  if(confirmMsg && !(await askConfirm(confirmMsg, confirmOptions))) return;
   const msgs = {
     approve_coach_device: mode === 'extra'
       ? 'اتوافق على الجهاز الإضافي وزاد حد أجهزة المدرب ✓'
@@ -1731,7 +1866,7 @@ async function setCoachDeviceLimit(id){
   if(!Number.isInteger(limit) || limit < 1 || limit > 10){
     REAL.adminError = 'حد الأجهزة لازم يبقى رقم من 1 لـ 10.'; render(); return;
   }
-  if(limit > 1 && !confirm('تخلي حد أجهزة المدرب ده ' + limit + '؟ ده استثناء بموافقتك انت بس.')) return;
+  if(limit > 1 && !(await askConfirm('تخلي حد أجهزة المدرب ده ' + limit + '؟ ده استثناء بموافقتك انت بس.', {confirmLabel:'تأكيد حد الأجهزة'}))) return;
   await masterAction('master-limit-' + id,
     {action:'set_device_limit', coach_id:id, allowed_device_limit:limit},
     'اتحفظ حد أجهزة المدرب: ' + limit + ' ✓');
@@ -1743,7 +1878,7 @@ async function resetCoachPasswordMaster(id){
   const temp = String(REAL.masterResetDraft[id] || '');
   const pErr = validateNewPassword(temp, null);
   if(pErr){ REAL.adminError = 'كلمة السر المؤقتة: ' + pErr + ' أو دوس «ولّد كلمة سر قوية».'; render(); return; }
-  if(!confirm('تعمل كلمة سر مؤقتة جديدة للمدرب ' + c.display_name + '؟ كلمة السر الحالية وجلساته هيقفوا، وأول دخول بالجديدة هيطلب منه يغيّرها.')) return;
+  if(!(await askConfirm('تعمل كلمة سر مؤقتة جديدة للمدرب ' + c.display_name + '؟ كلمة السر الحالية وجلساته هيقفوا، وأول دخول بالجديدة هيطلب منه يغيّرها.', {confirmLabel:'اعمل كلمة سر جديدة', danger:true}))) return;
   await masterAction('master-reset-' + id,
     {action:'reset_coach_password', coach_id:id, temp_password:temp},
     'اتعملت كلمة سر مؤقتة جديدة للمدرب ✓ ابعتها له من كارت النسخ',
@@ -2140,7 +2275,7 @@ async function saveCustomExercise(){
 async function deleteCustomExercise(id){
   const e = exById(id);
   if(!e || !e.custom || !e.mine){ toast('تقدر تحذف تمارينك الخاصة بس'); return; }
-  if(!confirm('تحذف «' + e.name + '» من تمارينك الخاصة؟ البرامج اللي اتبعتت قبل كده هتفضل محتفظة بنسخة التمرين، لكن الفيديو الخاص هيتشال.')) return;
+  if(!(await askConfirm('تحذف «' + e.name + '» من تمارينك الخاصة؟ البرامج اللي اتبعتت قبل كده هتفضل محتفظة بنسخة التمرين، لكن الفيديو الخاص هيتشال.', {confirmLabel:'احذف التمرين', danger:true}))) return;
   const {error} = await REAL.sb.from('custom_exercises').delete()
     .eq('id', e.customId).eq('coach_id', REAL.profile.id);
   if(error){ toast(customErrAr(error, 'delete')); return; }
