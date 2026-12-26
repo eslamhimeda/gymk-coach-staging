@@ -1,9 +1,9 @@
 /* ============================================================================
    GYMK Coach — real backend layer (Supabase)
-   Login MVP: email OTP / magic link (free). WhatsApp number is profile
-   contact data for wa.me buttons only — it is NOT a login credential.
-   Future: paid phone OTP can replace signInEmail() below without changing
-   profiles/invites/programmes. No phone OTP is faked here.
+   Login: free email magic link OR email+password. Password login avoids
+   repeated magic-link emails (and free-tier email rate limits) when a coach
+   and trainee switch accounts. WhatsApp is profile contact data for wa.me
+   buttons only — it is NOT a login credential. No phone OTP is faked here.
    ============================================================================ */
 (function(){
 'use strict';
@@ -13,22 +13,40 @@ const configured = !!(cfg.SUPABASE_URL && cfg.SUPABASE_ANON_KEY &&
 const REAL = {
   configured, sb:null, user:null, profile:null, coach:null,
   inviteToken: parseInviteToken(), needsProfile:false, needsInvite:false,
-  authRole: null, busy:false, loadingFor:null, inviteConflict:false,
-  programmeIdByTrainee:{}, versionByTrainee:{}, persistTimers:{}
+  authRole: null, authMode:'magic', authDraft:{}, passwordMsg:'', passwordError:'',
+  busy:false, loadingFor:null, inviteConflict:false,
+  programmeIdByTrainee:{}, versionByTrainee:{}, persistTimers:{}, customSignedUrls:{}, customDraft:null
 };
 try{
   const pending = JSON.parse(localStorage.getItem('gymk_pending_profile') || 'null');
   REAL.authRole = REAL.inviteToken ? 'trainee' : (pending && pending.role) || 'coach';
 }catch(e){ REAL.authRole = REAL.inviteToken ? 'trainee' : 'coach'; }
 
+function isValidInviteToken(token){
+  // create_invite() issues gymk_ + 16 random bytes as hex (32 hex chars).
+  // Anything else (fake/test/typo tokens) must never be persisted as a
+  // pending invite, or it traps the browser in trainee-locked state.
+  return /^gymk_[0-9a-f]{32}$/i.test(String(token || '').trim());
+}
 function parseInviteToken(){
   try{
     const q = new URLSearchParams(location.search).get('invite');
-    if(q) return q.trim();
+    if(q) return isValidInviteToken(q) ? q.trim() : null;
     const h = location.hash.replace(/^#/, '');
     const hp = new URLSearchParams(h.indexOf('=') >= 0 ? h : '');
-    return (hp.get('invite') || '').trim() || null;
+    const t = (hp.get('invite') || '').trim();
+    return isValidInviteToken(t) ? t : null;
   }catch(e){ return null; }
+}
+function urlHadInvalidInvite(){
+  try{
+    const q = new URLSearchParams(location.search).get('invite');
+    if(q) return !isValidInviteToken(q);
+    const h = location.hash.replace(/^#/, '');
+    const hp = new URLSearchParams(h.indexOf('=') >= 0 ? h : '');
+    const t = (hp.get('invite') || '').trim();
+    return !!t && !isValidInviteToken(t);
+  }catch(e){ return false; }
 }
 function extractInviteToken(value){
   const v = String(value || '').trim();
@@ -36,18 +54,18 @@ function extractInviteToken(value){
   // Whole WhatsApp message pasted: token may appear in the link and/or alone
   // on its own line. Prefer the gymk_ token anywhere in the text.
   const gymk = v.match(/gymk_[A-Za-z0-9_-]+/);
-  if(gymk) return gymk[0];
+  if(gymk) return isValidInviteToken(gymk[0]) ? gymk[0] : null;
   try{
     const u = new URL(v);
     const q = u.searchParams.get('invite');
-    if(q) return q.trim();
+    if(q) return isValidInviteToken(q) ? q.trim() : null;
     const hp = new URLSearchParams(u.hash.replace(/^#/, ''));
-    if(hp.get('invite')) return hp.get('invite').trim();
+    if(hp.get('invite')){ const t = hp.get('invite').trim(); return isValidInviteToken(t) ? t : null; }
   }catch(e){}
   const m = v.match(/[?&#]invite=([A-Za-z0-9_-]+)/);
-  if(m) return m[1];
+  if(m) return isValidInviteToken(m[1]) ? m[1] : null;
   // Single pasted code only; never send a whole message as a token.
-  if(!/\s/.test(v)) return v.replace(/^[<("']+|[>)"'.,;:!?]+$/g, '');
+  if(!/\s/.test(v)){ const t = v.replace(/^[<("']+|[>)"'.,;:!?]+$/g, ''); return isValidInviteToken(t) ? t : null; }
   return null;
 }
 function appBase(){
@@ -58,13 +76,24 @@ function inviteLink(token){
   const base = appBase();
   return base + (base.indexOf('?') >= 0 ? '&' : '?') + 'invite=' + encodeURIComponent(token);
 }
+const PENDING_INVITE_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // matches invite validity
 function pendingInvite(){
-  try{ return JSON.parse(localStorage.getItem('gymk_pending_invite') || sessionStorage.getItem('gymk_pending_invite') || 'null'); }catch(e){ return null; }
+  let saved = null;
+  try{ saved = JSON.parse(localStorage.getItem('gymk_pending_invite') || sessionStorage.getItem('gymk_pending_invite') || 'null'); }catch(e){ saved = null; }
+  if(!saved || !isValidInviteToken(saved.token) ||
+     !saved.savedAt || (Date.now() - saved.savedAt) > PENDING_INVITE_MAX_AGE){
+    if(saved) clearPendingInvite(); // fake/stale pending invite must not trap the browser
+    return null;
+  }
+  return saved;
 }
 function savePendingInvite(patch){
   const cur = pendingInvite() || {};
-  const next = Object.assign({}, cur, patch || {}, {savedAt: Date.now()});
-  if(!next.token) return;
+  const next = Object.assign({}, cur, patch || {});
+  if(!isValidInviteToken(next.token)){ clearPendingInvite(); return; }
+  // Preserve the original savedAt for the same token so reloads cannot
+  // extend a pending invite forever.
+  next.savedAt = (cur.token === next.token && cur.savedAt) ? cur.savedAt : Date.now();
   try{ localStorage.setItem('gymk_pending_invite', JSON.stringify(next)); }catch(e){}
   try{ sessionStorage.setItem('gymk_pending_invite', JSON.stringify(next)); }catch(e){}
 }
@@ -72,11 +101,32 @@ function clearPendingInvite(){
   try{ localStorage.removeItem('gymk_pending_invite'); }catch(e){}
   try{ sessionStorage.removeItem('gymk_pending_invite'); }catch(e){}
 }
+REAL.inviteFromStorage = false;
+REAL.inviteInvalid = urlHadInvalidInvite();
 (function restorePendingInvite(){
   const saved = pendingInvite();
   if(REAL.inviteToken) savePendingInvite({token: REAL.inviteToken, role:'trainee'});
-  else if(saved && saved.token) REAL.inviteToken = saved.token;
+  else if(saved && saved.token){ REAL.inviteToken = saved.token; REAL.inviteFromStorage = true; }
+  // Role visual state must agree with the lock: a restored pending invite
+  // means trainee is the selected role, never coach.
+  if(REAL.inviteToken) REAL.authRole = 'trainee';
 })();
+function syncAuthRole(){
+  if(REAL.inviteToken) REAL.authRole = 'trainee';
+  else if(REAL.authRole !== 'coach' && REAL.authRole !== 'trainee') REAL.authRole = 'coach';
+  return REAL.authRole;
+}
+function cancelPendingInvite(){
+  REAL.inviteToken = null; REAL.inviteFromStorage = false; REAL.inviteInvalid = false;
+  REAL.inviteConflict = false; REAL.needsInvite = false;
+  clearPendingInvite();
+  const p = pendingProfile();
+  if(p) savePending(Object.assign({}, p, {role:'coach', invite:null}));
+  REAL.authRole = 'coach'; S.mode = 'coach'; S.authError = '';
+  REAL.authMsg = 'اتلغت الدعوة المحفوظة على الجهاز ده ✓ دلوقتي تقدر تدخل كمدرب، أو تفتح لينك دعوة جديد لو وصلك.';
+  try{ history.replaceState(null, '', appBase()); }catch(e){}
+  render();
+}
 function waE164(raw){
   const d = waNum(raw || '');
   return d ? '+' + d : null;
@@ -91,7 +141,14 @@ function errAr(err){
   if(m.indexOf('COACH_ONLY') >= 0) return 'الدعوات بيعملها حساب المدرب بس.';
   if(m.indexOf('TRAINEE_ONLY') >= 0) return 'انت داخل دلوقتي بحساب مدرب. عشان تفعّل دعوة متدرب سجل خروج وادخل بإيميل المتدرب، أو افتح لينك الدعوة في متصفح خاص/موبايل تاني.';
   if(m.indexOf('WHATSAPP_INVALID') >= 0) return 'رقم الواتساب مش مظبوط — اكتبه بصيغة 0100…';
-  if(/rate limit|too many/i.test(m)) return 'طلبات الدخول كترت شوية — استنى دقيقة وجرب تاني، أو افتح لينك الدخول اللي وصلك في الإيميل.';
+  if(/invalid login credentials|invalid.*credentials|wrong password/i.test(m)) return 'الإيميل أو كلمة السر مش صح — راجعهم وجرب تاني. لو لسه ما عملتش كلمة سر للحساب ده، ادخل بلينك الإيميل الأول وبعدين اعمل كلمة سر من إعدادات حسابك.';
+  if(/email not confirmed|confirm your email|not confirmed/i.test(m)) return 'الإيميل لسه ما اتأكدش — افتح إيميل التأكيد اللي وصلك ودوس اللينك، وبعدين ارجع ادخل بكلمة السر أو بلينك الدخول.';
+  if(/user already registered|already registered|already exists/i.test(m)) return 'الإيميل ده له حساب بالفعل — ادخل بكلمة السر لو كنت عملتها، أو اطلب لينك دخول على الإيميل. نفس الإيميل ما ينفعش يبقى مدرب ومتدرب في نفس الوقت.';
+  if(/weak password|password.*(short|weak|least|characters)|should be at least/i.test(m)) return 'كلمة السر ضعيفة أو قصيرة — اعمل كلمة سر 8 حروف على الأقل وفيها حروف وأرقام.';
+  if(/same password|different from.*old|new password.*different/i.test(m)) return 'كلمة السر الجديدة لازم تبقى مختلفة عن كلمة السر الحالية.';
+  if(/signups? not allowed|signup.*disabled|sign ups are disabled/i.test(m)) return 'إنشاء حسابات جديدة مقفول من إعدادات المشروع دلوقتي — ادخل بلينك الإيميل أو كلم مسؤول التطبيق يفعّل إنشاء الحسابات.';
+  if(/auth session missing|session.*missing|not authenticated|jwt.*expired/i.test(m)) return 'جلسة الدخول خلصت — سجل دخولك تاني بالإيميل وكلمة السر أو بلينك الإيميل.';
+  if(/rate limit|too many|email rate/i.test(m)) return 'طلبات إيميلات الدخول وصلت لحد الإرسال المجاني مؤقتًا — لو عامل كلمة سر لحسابك ادخل بيها دلوقتي، أو استنى شوية واطلب لينك جديد.';
   if(/invalid.*email|email.*invalid/i.test(m)) return 'الإيميل مش مظبوط — راجعه واكتبه صح.';
   if(/token.*expired|otp.*expired|expired/i.test(m)) return 'كود/لينك الدخول صلاحيته خلصت — اطلب واحد جديد.';
   if(/failed to fetch|network/i.test(m)) return 'مفيش اتصال بالسيرفر — اتأكد من النت وجرب تاني.';
@@ -104,6 +161,63 @@ function savePending(p){
   try{ localStorage.setItem('gymk_pending_profile', JSON.stringify(p)); }catch(e){}
 }
 function clearPending(){ try{ localStorage.removeItem('gymk_pending_profile'); }catch(e){} }
+
+/* ---------- email + password helpers ---------- */
+function captureAuthDraft(){
+  const d = Object.assign({}, REAL.authDraft || {});
+  const map = {realName:'name', realWhats:'whatsapp', realEmail:'email'};
+  Object.keys(map).forEach(id => {
+    const el = document.getElementById(id);
+    if(el) d[map[id]] = el.value;
+  });
+  REAL.authDraft = d;
+  return d;
+}
+function authDraftValue(key, fallback){
+  const d = REAL.authDraft || {};
+  return d[key] != null && d[key] !== '' ? d[key] : (fallback || '');
+}
+function passwordField(id, label, autocomplete, half){
+  return '<div class="field' + (half ? ' half' : '') + '"><label class="f" for="' + id + '">' + label + '</label>' +
+    '<div class="passWrap"><input class="inp" id="' + id + '" type="password" dir="ltr" placeholder="••••••••" value="" autocomplete="' + autocomplete + '">' +
+    '<button type="button" class="btn sm ghost passToggle" aria-label="إظهار أو إخفاء كلمة السر" ' + A('realTogglePassword', id) + '>إظهار</button></div></div>';
+}
+function validateNewPassword(password, confirm){
+  if(!password) return 'اكتب كلمة السر الأول.';
+  if(password.length < 8 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password))
+    return 'كلمة السر لازم تبقى 8 حروف على الأقل وفيها حروف وأرقام. مثال للشكل بس: Gymk2026 — ما تستخدمش المثال نفسه.';
+  if(confirm != null && password !== confirm) return 'كلمة السر وتأكيدها مش زي بعض — اكتبهم تاني بنفس الشكل.';
+  return '';
+}
+function collectAuthForm(mode){
+  captureAuthDraft();
+  const email = fieldVal('realEmail').toLowerCase();
+  const name = fieldVal('realName'), whats = fieldVal('realWhats');
+  const manual = document.getElementById('realInviteCode');
+  if(manual && manual.value.trim()){
+    const extracted = extractInviteToken(manual.value);
+    if(!extracted){ S.authError = 'كود الدعوة اللي لصقته مش بصيغة صح — الصق رسالة الدعوة أو اللينك كامل زي ما وصلك من مدربك، أو سيب الخانة فاضية.'; render(); return null; }
+    REAL.inviteToken = extracted; REAL.inviteFromStorage = false; REAL.inviteInvalid = false;
+  }
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){ S.authError = 'اكتب إيميل صح عشان تقدر تدخل حسابك.'; render(); return null; }
+  if(REAL.inviteToken) REAL.authRole = 'trainee';
+  const needsName = mode === 'signup' || REAL.inviteToken || REAL.authRole === 'trainee';
+  if(needsName && name.length < 2){ S.authError = 'اكتب اسمك الأول عشان ملفك يتعمل صح بعد الدخول.'; render(); return null; }
+  if(REAL.inviteToken && !waE164(whats)){ S.authError = 'اكتب رقم الواتساب بتاعك بصيغة 0100… عشان مدربك يقدر يكلمك من جوه التطبيق.'; render(); return null; }
+  if(whats && !waE164(whats)){ S.authError = 'رقم الواتساب مش مظبوط — اكتبه بصيغة 0100… أو سيبه فاضي دلوقتي وضيفه في ملفك بعد الدخول.'; render(); return null; }
+  const pending = {role: REAL.inviteToken ? 'trainee' : REAL.authRole, name, whatsapp: whats, email,
+               invite: REAL.inviteToken || null};
+  savePending(pending);
+  if(REAL.inviteToken) savePendingInvite({token: REAL.inviteToken, role:'trainee', name, whatsapp: whats, email});
+  REAL.authDraft = {name, whatsapp: whats, email};
+  return {email, name, whats, pending};
+}
+function clearPasswordInputs(){
+  ['realPassword','realPassword2','setPassword','setPassword2'].forEach(id => {
+    const el = document.getElementById(id);
+    if(el) el.value = '';
+  });
+}
 
 /* ---------- banner / journey ---------- */
 const _journeyHtml = journeyHtml;
@@ -121,17 +235,18 @@ pilotBanner = function(){
       (REAL.user && REAL.user.email ? ' • <span dir="ltr">' + esc(REAL.user.email) + '</span>' : '') + '</span>' +
       '<button class="btn sm" ' + A('realRefresh') + '>تحديث البيانات</button>' +
       '<button class="btn sm ghost" ' + A('realLogout') + '>تسجيل خروج</button></div></div>';
-  return '<div class="noteBox" style="margin-bottom:12px"><b>GYMK Coach</b> — الدخول بالإيميل مجانًا، ورقم الواتساب بيتحط في ملفك للتواصل بس ومش هو وسيلة الدخول.</div>';
+  return '<div class="noteBox" style="margin-bottom:12px"><b>GYMK Coach</b> — الدخول بلينك الإيميل أو بكلمة سر، ورقم الواتساب بيتحط في ملفك للتواصل بس ومش هو وسيلة الدخول.</div>';
 };
 
 /* ---------- auth UI ---------- */
 function roleBtn(role, label, desc, disabled){
   const on = REAL.authRole === role;
-  return '<button class="card selCard ' + (on ? 'on' : '') + '" style="text-align:right;width:100%" ' +
+  return '<button class="card selCard ' + (on ? 'on' : '') + '" style="text-align:right;width:100%" aria-pressed="' + (on ? 'true' : 'false') + '" ' +
     (disabled ? 'disabled aria-disabled="true"' : A('realRole', role)) + '>' +
     '<span class="checkDot">✓</span><h3 style="margin:0">' + label + '</h3><span class="small">' + desc + '</span></button>';
 }
 vAuth = function(){
+  syncAuthRole();
   const p = Object.assign({}, pendingInvite() || {}, pendingProfile() || {});
   if(!REAL.configured){
     return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>' +
@@ -153,32 +268,55 @@ vAuth = function(){
       authField('realWhats', 'رقم الواتساب (للتواصل)', '0100…', 'tel', p.whatsapp || '', 1) + '</div>' +
       '<p class="small" style="margin:10px 0">رقم الواتساب مش وسيلة دخول ومش بيظهر غير للمدرب/المتدرب المرتبط بيك بس. الدخول دايمًا بالإيميل.</p>' +
       '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + A('realSaveProfile') + '>احفظ ملفي وادخل</button>' +
+      (REAL.inviteToken ? '<button class="btn gold" style="width:100%;margin-top:8px" ' + A('realCancelInvite') + '>إلغاء الدعوة دي والدخول كمدرب</button>' : '') +
       '<button class="btn ghost" style="width:100%;margin-top:8px" ' + A('realLogout') + '>تسجيل خروج</button>' +
       '</section></div>';
   }
   return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>' +
-    '<h1>GYMK Coach</h1><p class="sub" style="max-width:640px;margin:0 auto">منظومة واحدة بحسابين: المدرب يدير متدربينه ويبعت برامجهم، والمتدرب يستلم برنامجه ويسجل تمرينه من موبايله. الدخول بالإيميل مجانًا، ورقم الواتساب بيتحط في الملف للتواصل بس.</p></section>' +
+    '<h1>GYMK Coach</h1><p class="sub" style="max-width:640px;margin:0 auto">منظومة واحدة بحسابين: المدرب يدير متدربينه ويبعت برامجهم، والمتدرب يستلم برنامجه ويسجل تمرينه من موبايله. ادخل بلينك الإيميل أو بكلمة سر، ورقم الواتساب بيتحط في الملف للتواصل بس.</p></section>' +
     (REAL.inviteToken
-      ? '<section class="card" style="margin-top:14px;border-color:rgba(251,191,36,.5)"><h2>وصلك لينك دعوة من مدربك ✓</h2>' +
-        '<p class="sub">الدعوة دي بتفعّل حساب <b>متدرب</b> بس. سجّل أو ادخل بإيميلك انت — لازم يكون إيميل مختلف عن إيميل المدرب — وضيف اسمك ورقم الواتساب بتاعك في ملفك، وبعدها الدعوة هتربطك بمدربك على طول ويظهر برنامجك هنا أول ما يبعته. رقم الواتساب للتواصل مع مدربك بس ومش هو وسيلة الدخول.</p></section>'
-      : '') +
+      ? '<section class="card" style="margin-top:14px;border-color:rgba(251,191,36,.5)"><h2>' +
+        (REAL.inviteFromStorage ? 'في دعوة محفوظة على الجهاز ده' : 'وصلك لينك دعوة من مدربك ✓') + '</h2>' +
+        '<p class="sub">الدعوة دي بتفعّل حساب <b>متدرب</b> بس، واختيار الدور مقفول على المتدرب طول ما هي محفوظة. سجّل أو ادخل بإيميلك انت — لازم يكون إيميل مختلف عن إيميل المدرب — وضيف اسمك ورقم الواتساب بتاعك في ملفك، وبعدها الدعوة هتربطك بمدربك على طول ويظهر برنامجك هنا أول ما يبعته. رقم الواتساب للتواصل مع مدربك بس ومش هو وسيلة الدخول.</p>' +
+        '<button class="btn gold" style="width:100%;margin-top:10px" ' + A('realCancelInvite') + '>إلغاء الدعوة دي والدخول كمدرب</button>' +
+        '<p class="small" style="margin-top:8px">لو اللينك ده مش بتاعك أو فتحته بالغلط، دوس إلغاء وهتقدر تختار مدرب وتسجل من نفس اللينك الأساسي.</p></section>'
+      : (REAL.inviteInvalid
+        ? '<section class="card" style="margin-top:14px;border-color:rgba(251,191,36,.5)"><h2>لينك الدعوة ده مش بصيغة صح</h2>' +
+          '<p class="sub">الكود اللي في اللينك مش كود دعوة حقيقي، فمش هيتحفظ ومش هيقفل اختيار الدور. تقدر تدخل كمدرب عادي، أو تطلب من مدربك يبعت لينك الدعوة الصح.</p>' +
+          '<button class="btn gold" style="width:100%;margin-top:10px" ' + A('realCancelInvite') + '>إلغاء الدعوة دي والدخول كمدرب</button></section>'
+        : '')) +
     '<section class="card authForm" style="margin-top:14px">' +
     (S.authError ? '<div class="errBox">' + esc(S.authError) + '</div>' : '') +
     (REAL.authMsg ? '<div class="okBox" style="margin-bottom:12px">' + esc(REAL.authMsg) + '</div>' : '') +
     '<div class="grid two" style="margin-bottom:14px">' +
       (REAL.inviteToken
         ? roleBtn('trainee', 'أنا متدرب ✓', 'اختيار مقفول على المتدرب لأنك فاتح لينك دعوة. استخدم إيميلك انت، مش إيميل المدرب.') +
-          roleBtn('coach', 'أنا مدرب', 'مش متاح من لينك الدعوة ده. لو انت المدرب، انسخ اللينك وابعه للمتدرب يفتحه من موبايله.', true)
+          roleBtn('coach', 'أنا مدرب', 'مش متاح وانت مفعّل دعوة متدرب. لو عايز تدخل كمدرب، دوس «إلغاء الدعوة دي والدخول كمدرب» فوق.', true)
         : roleBtn('coach', 'أنا مدرب', 'لوحة متدربينك، دعوات بلينك واتساب، منشئ برامج، ومساعد بيقترح وانت تقرر.') +
           roleBtn('trainee', 'أنا متدرب', 'برنامجك وبريفه وشرح التمارين وتسجيل أوزانك، مرتبط بمدربك بلينك الدعوة.')) +
-    '</div><div class="row">' +
-      authField('realName', 'اسمك', REAL.authRole === 'coach' ? 'مثال: كابتن إسلام' : 'اسمك اللي المدرب هيشوفه', 'text', p.name || '', 1) +
-      authField('realWhats', 'رقم الواتساب (للتواصل)', '0100…', 'tel', p.whatsapp || '', 1) +
-    '</div><div class="row">' +
-      authField('realEmail', 'الإيميل (وسيلة الدخول)', 'you@example.com', 'email', p.email || '', 1) +
     '</div>' +
-    '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + A('realSendEmail') + '>ابعت لي لينك الدخول على الإيميل</button>' +
-    '<p class="small" style="margin:12px 0 6px">هيوصلك إيميل فيه <b>لينك دخول</b> — افتحه من نفس الموبايل والمتصفح وهتدخل على طول من غير كلمة سر. مفيش كود أرقام في الإيميل حاليًا.</p>' +
+    '<div class="authModes" role="tablist" aria-label="طريقة الدخول">' +
+      '<button type="button" class="btn ' + (REAL.authMode === 'magic' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','magic') + '>لينك الإيميل</button>' +
+      '<button type="button" class="btn ' + (REAL.authMode === 'password' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','password') + '>الدخول بكلمة سر</button>' +
+      '<button type="button" class="btn ' + (REAL.authMode === 'signup' ? 'pri' : 'ghost') + '" ' + A('realAuthMode','signup') + '>حساب جديد بكلمة سر</button>' +
+    '</div><div class="row">' +
+      authField('realName', 'اسمك', REAL.authRole === 'coach' ? 'مثال: كابتن إسلام' : 'اسمك اللي المدرب هيشوفه', 'text', authDraftValue('name', p.name || ''), 1) +
+      authField('realWhats', 'رقم الواتساب (للتواصل)', '0100…', 'tel', authDraftValue('whatsapp', p.whatsapp || ''), 1) +
+    '</div><div class="row">' +
+      authField('realEmail', 'الإيميل (وسيلة الدخول)', 'you@example.com', 'email', authDraftValue('email', p.email || ''), 1) +
+    '</div>' +
+    (REAL.authMode === 'password'
+      ? '<div class="row">' + passwordField('realPassword', 'كلمة السر', 'current-password', 1) + '</div>' +
+        '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordLogin') + '>ادخل بكلمة السر</button>' +
+        '<p class="small" style="margin:12px 0 6px">دي أسرع طريقة للتبديل بين حساب المدرب والمتدرب من غير ما تستنى إيميلات دخول. لو لسه ما عملتش كلمة سر لحسابك، ادخل مرة بلينك الإيميل وبعدين اعملها من <b>إعدادات حسابك</b> تحت في صفحتك.</p>'
+      : REAL.authMode === 'signup'
+      ? '<div class="row">' + passwordField('realPassword', 'اعمل كلمة سر', 'new-password', 1) +
+        passwordField('realPassword2', 'أكد كلمة السر', 'new-password', 1) + '</div>' +
+        '<p class="small" style="margin:0 0 10px">كلمة السر 8 حروف على الأقل وفيها حروف وأرقام، وما تستخدمهاش في حسابات تانية.</p>' +
+        '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realPasswordSignup') + '>اعمل حسابي بكلمة سر</button>' +
+        '<p class="small" style="margin:12px 0 6px">حسب إعدادات المشروع، ممكن يوصلك إيميل تأكيد ولازم تدوس اللينك اللي فيه قبل أول دخول بكلمة السر. لو دخلت على طول، الدعوة المحفوظة هتتفعّل بعد إنشاء ملفك.</p>'
+      : '<button class="btn pri" style="width:100%;padding:15px;font-size:15px" ' + (REAL.busy ? 'disabled ' : '') + A('realSendEmail') + '>ابعت لي لينك الدخول على الإيميل</button>' +
+        '<p class="small" style="margin:12px 0 6px">هيوصلك إيميل فيه <b>لينك دخول</b> — افتحه من نفس الموبايل والمتصفح وهتدخل على طول. مفيش كود أرقام في الإيميل حاليًا. بعد ما تدخل تقدر تعمل كلمة سر من إعدادات حسابك عشان تدخل بعد كده من غير إيميلات.</p>') +
     (REAL.authRole === 'trainee'
       ? '<label class="f" style="margin-top:14px">' + (REAL.inviteToken ? 'كود الدعوة محفوظ من اللينك ✓ لو عايز تغيّره الصق لينك أو كود تاني هنا' : 'عندك لينك أو كود دعوة من مدربك؟ الصقه هنا أو افتح لينك الدعوة نفسه') + '</label>' +
         '<input class="inp" id="realInviteCode" placeholder="الصق رسالة الدعوة أو اللينك أو الكود gymk_…" value="">'
@@ -187,26 +325,86 @@ vAuth = function(){
 };
 
 async function signInEmail(){
-  const email = fieldVal('realEmail').toLowerCase();
-  const name = fieldVal('realName'), whats = fieldVal('realWhats');
-  const manual = document.getElementById('realInviteCode');
-  if(manual && manual.value.trim()) REAL.inviteToken = extractInviteToken(manual.value);
-  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){ S.authError = 'اكتب إيميل صح عشان يوصلك لينك الدخول.'; render(); return; }
-  if(REAL.inviteToken) REAL.authRole = 'trainee';
-  if((REAL.inviteToken || REAL.authRole === 'trainee') && name.length < 2){ S.authError = 'اكتب اسمك الأول عشان ملفك يتعمل صح بعد الدخول.'; render(); return; }
-  if(REAL.inviteToken && !waE164(whats)){ S.authError = 'اكتب رقم الواتساب بتاعك بصيغة 0100… عشان مدربك يقدر يكلمك من جوه التطبيق.'; render(); return; }
-  if(whats && !waE164(whats)){ S.authError = 'رقم الواتساب مش مظبوط — اكتبه بصيغة 0100… أو سيبه فاضي دلوقتي وضيفه في ملفك بعد الدخول.'; render(); return; }
-  const pending = {role: REAL.inviteToken ? 'trainee' : REAL.authRole, name, whatsapp: whats, email,
-               invite: REAL.inviteToken || null};
-  savePending(pending);
-  if(REAL.inviteToken) savePendingInvite({token: REAL.inviteToken, role:'trainee', name, whatsapp: whats, email});
+  const form = collectAuthForm('magic');
+  if(!form) return;
   REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري إرسال لينك الدخول…'; render();
   const redirectTo = REAL.inviteToken ? inviteLink(REAL.inviteToken) : appBase();
-  const {error} = await REAL.sb.auth.signInWithOtp({email, options:{emailRedirectTo: redirectTo, shouldCreateUser:true}});
+  const {error} = await REAL.sb.auth.signInWithOtp({email: form.email, options:{emailRedirectTo: redirectTo, shouldCreateUser:true}});
   REAL.busy = false;
   if(error){ S.authError = errAr(error); REAL.authMsg = ''; }
-  else REAL.authMsg = 'اتبعت لينك الدخول لإيميلك ✓ افتح الإيميل من نفس الموبايل والمتصفح ودوس اللينك، وهتدخل على طول' + (REAL.inviteToken ? ' والدعوة محفوظة وهتتفعّل بعد إنشاء ملف المتدرب.' : '.') + ' بص في الـ Spam لو ما وصلش في دقيقة.';
+  else REAL.authMsg = 'اتبعت لينك الدخول لإيميلك ✓ افتح الإيميل من نفس الموبايل والمتصفح ودوس اللينك، وهتدخل على طول' + (REAL.inviteToken ? ' والدعوة محفوظة وهتتفعّل بعد إنشاء ملف المتدرب.' : '.') + ' بص في الـ Spam لو ما وصلش في دقيقة. لو عامل كلمة سر لحسابك، تقدر تدخل بيها من تبويب «الدخول بكلمة سر» من غير ما تستنى الإيميل.';
   render();
+}
+async function signInPassword(){
+  const form = collectAuthForm('password');
+  if(!form) return;
+  const passwordEl = document.getElementById('realPassword');
+  const password = passwordEl ? passwordEl.value : '';
+  if(!password){ S.authError = 'اكتب كلمة السر عشان تدخل.'; render(); return; }
+  REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري الدخول بكلمة السر…'; render();
+  const {data, error} = await REAL.sb.auth.signInWithPassword({email: form.email, password});
+  REAL.busy = false;
+  clearPasswordInputs();
+  if(error){ S.authError = errAr(error); REAL.authMsg = ''; render(); return; }
+  REAL.user = data && data.user ? data.user : REAL.user;
+  REAL.authMsg = '';
+  await loadAccount(true);
+}
+async function signUpPassword(){
+  const form = collectAuthForm('signup');
+  if(!form) return;
+  const passwordEl = document.getElementById('realPassword');
+  const confirmEl = document.getElementById('realPassword2');
+  const password = passwordEl ? passwordEl.value : '';
+  const confirm = confirmEl ? confirmEl.value : '';
+  const invalid = validateNewPassword(password, confirm);
+  if(invalid){ S.authError = invalid; render(); return; }
+  REAL.busy = true; S.authError = ''; REAL.authMsg = 'جاري إنشاء حسابك…'; render();
+  const redirectTo = REAL.inviteToken ? inviteLink(REAL.inviteToken) : appBase();
+  const {data, error} = await REAL.sb.auth.signUp({
+    email: form.email,
+    password,
+    options: {
+      emailRedirectTo: redirectTo,
+      data: {role: form.pending.role, display_name: form.name, whatsapp: form.whats || null}
+    }
+  });
+  REAL.busy = false;
+  clearPasswordInputs();
+  if(error){ S.authError = errAr(error); REAL.authMsg = ''; render(); return; }
+  if(data && data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0){
+    S.authError = 'الإيميل ده له حساب بالفعل — ادخل بكلمة السر لو كنت عملتها، أو اطلب لينك دخول على الإيميل. نفس الإيميل ما ينفعش يبقى مدرب ومتدرب في نفس الوقت.';
+    REAL.authMode = 'password'; REAL.authMsg = ''; render(); return;
+  }
+  if(data && data.session){
+    REAL.user = data.session.user || data.user;
+    REAL.authMsg = '';
+    await loadAccount(true);
+    return;
+  }
+  REAL.authMode = 'password';
+  REAL.authMsg = 'اتعمل الحساب ✓ ممكن يكون مطلوب تأكيد الإيميل قبل أول دخول: افتح إيميل التأكيد ودوس اللينك اللي فيه، وبعدين ارجع ادخل من تبويب «الدخول بكلمة سر» بنفس الإيميل وكلمة السر.' +
+    (REAL.inviteToken ? ' دعوة المدرب محفوظة على الجهاز ده وهتتفعّل بعد دخولك وإنشاء ملف المتدرب.' : '');
+  render();
+}
+async function setAccountPassword(){
+  if(!REAL.user || !REAL.profile){ toast('سجل دخولك الأول عشان تعمل كلمة سر لحسابك'); return; }
+  const passwordEl = document.getElementById('setPassword');
+  const confirmEl = document.getElementById('setPassword2');
+  const password = passwordEl ? passwordEl.value : '';
+  const confirm = confirmEl ? confirmEl.value : '';
+  const invalid = validateNewPassword(password, confirm);
+  REAL.passwordMsg = ''; REAL.passwordError = invalid;
+  if(invalid){ render(); return; }
+  REAL.busy = true; render();
+  const {error} = await REAL.sb.auth.updateUser({password});
+  REAL.busy = false;
+  clearPasswordInputs();
+  if(error){ REAL.passwordError = errAr(error); render(); return; }
+  REAL.passwordError = '';
+  REAL.passwordMsg = 'اتحفظت كلمة سر حسابك ✓ من المرة الجاية تقدر تسجل خروج وتدخل بإيميلك وكلمة السر على طول، من غير لينك إيميل.';
+  render();
+  toast('اتحفظت كلمة السر ✓ تقدر تدخل بيها من المرة الجاية');
 }
 async function saveProfile(preset){
   const p = preset || pendingProfile() || {};
@@ -240,7 +438,10 @@ async function redeemInvite(token){
     const msg = String(error.message || '');
     if(msg.indexOf('TRAINEE_ONLY') >= 0){ REAL.inviteConflict = true; savePendingInvite({token, role:'trainee'}); }
     else if(/INVITE_USED|INVITE_EXPIRED|INVITE_REVOKED|INVITE_NOT_FOUND|ALREADY_LINKED/.test(msg)){
-      REAL.inviteToken = null; clearPendingInvite();
+      REAL.inviteToken = null; REAL.inviteFromStorage = false; REAL.inviteConflict = false;
+      clearPendingInvite();
+      const pp = pendingProfile();
+      if(pp) savePending(Object.assign({}, pp, {invite:null}));
       try{ history.replaceState(null, '', appBase()); }catch(e){}
     } else savePendingInvite({token, role:'trainee'});
     return false;
@@ -270,7 +471,7 @@ function fmtDay(iso){
 function mapTrainee(profile, progRow, logs, nutritionRow, notes, checkins){
   const programme = progRow ? clone(progRow.programme) : mkProg('لسه مفيش برنامج', 'هيتحدد مع المدرب', 6, [{name:'يوم 1', items:[]}]);
   if(!programme.days || !programme.days.length) programme.days = [{name:'يوم 1', items:[]}];
-  programme.days.forEach((d, di) => { d.items = d.items || []; d.items.forEach((it, ii) => { if(!it.uid) it.uid = 'd' + di + 'i' + ii; }); });
+  programme.days.forEach((d, di) => { d.items = d.items || []; d.items.forEach((it, ii) => { if(!it.uid) it.uid = 'd' + di + 'i' + ii; if(it.customSnapshot) registerCustomSnapshot(it.customSnapshot); }); });
   const exLogs = (logs || []).filter(l => l.exercise_key.indexOf('__day__') !== 0);
   const recent = exLogs.filter(l => (Date.now() - new Date(l.log_date).getTime()) < 28 * 864e5);
   const adherence = recent.length ? Math.round(100 * recent.filter(l => l.completed).length / recent.length) : 0;
@@ -345,6 +546,7 @@ async function loadCoachData(){
     profiles = pr.data || []; programmes = pg.data || []; logs = lg.data || [];
     nutrition = nu.data || []; notes = nt.data || []; checkins = ck.data || [];
   }
+  await loadCustomExercises();
   trainees = profiles.map(p => mapTrainee(p,
     programmes.find(x => x.trainee_id === p.id),
     logs.filter(x => x.trainee_id === p.id),
@@ -379,6 +581,7 @@ async function loadTraineeData(){
     REAL.sb.from('check_ins').select('*').eq('trainee_id', me).order('created_at', {ascending:false}).limit(50)
   ]);
   [pg, lg, nu, ck].forEach(r => { if(r.error) throw r.error; });
+  await loadCustomExercises();
   const self = mapTrainee(REAL.profile, (pg.data || [])[0], lg.data || [], (nu.data || [])[0], [], ck.data || []);
   trainees = [self];
   hydrateTodayLogs(me, lg.data || []);
@@ -406,8 +609,9 @@ async function loadAccount(force){
     REAL.needsProfile = false;
     if(!REAL.inviteToken){
       const saved = pendingInvite();
-      if(saved && saved.token) REAL.inviteToken = saved.token;
+      if(saved && saved.token){ REAL.inviteToken = saved.token; REAL.inviteFromStorage = true; }
     }
+    syncAuthRole();
     if(REAL.inviteToken){
       if(REAL.profile.role === 'trainee') await redeemInvite(REAL.inviteToken);
       else {
@@ -425,11 +629,13 @@ async function loadAccount(force){
   }finally{ REAL.loadingFor = null; }
 }
 async function logout(){
-  const keepInvite = REAL.inviteToken;
+  const keepInvite = isValidInviteToken(REAL.inviteToken) ? REAL.inviteToken : null;
+  const prevRole = REAL.profile && REAL.profile.role;
   try{ if(REAL.sb) await REAL.sb.auth.signOut(); }catch(e){}
-  REAL.user = null; REAL.profile = null; REAL.coach = null; REAL.needsProfile = false; REAL.needsInvite = false;
-  REAL.inviteConflict = false;
+  REAL.user = null; REAL.profile = null; REAL.coach = null; REAL.needsProfile = false; REAL.needsInvite = false; S.customExercises = []; S.customSetupNeeded = false; REAL.customSignedUrls = {}; REAL.customDraft = null;
+  REAL.inviteConflict = false; REAL.passwordMsg = ''; REAL.passwordError = ''; REAL.authDraft = {};
   S.account = null; trainees = []; S.screen = 'dash'; S.mode = keepInvite ? 'trainee' : 'coach'; S.railSection = null;
+  REAL.authRole = keepInvite ? 'trainee' : (prevRole === 'trainee' ? 'trainee' : 'coach');
   clearPending();
   if(keepInvite){
     REAL.inviteToken = keepInvite; REAL.authRole = 'trainee';
@@ -499,7 +705,7 @@ confirmAssign = async function(){
   if(!S.assignSel.length || total === 0 || emptyDay){ _confirmAssign(); return; }
   const rows = S.assignSel.map(id => {
     const t = trainees.find(x => x.id === id);
-    const programme = clone(S.builder); programme.weeks = S.assignWeeks;
+    const programme = clone(S.builder); programme.weeks = S.assignWeeks; programme.days.forEach(d => d.items.forEach(it => { const snap = customSnapshot(exById(it.exId)); if(snap) it.customSnapshot = snap; }));
     return {coach_id: REAL.profile.id, trainee_id: id, title: S.builder.name, goal: S.builder.goal,
       brief: {start: S.assignDate, weeks: S.assignWeeks, msg: S.assignMsg,
               text: briefText(S.builder, t, {start: S.assignDate, weeks: S.assignWeeks, msg: S.assignMsg})},
@@ -642,8 +848,362 @@ vTrainee = function(){
   return _vTrainee();
 };
 
+
+/* ---------- account settings: set/change password ---------- */
+function accountSettingsHtml(){
+  if(!REAL.profile || !REAL.user) return '';
+  return secHead(9, 'إعدادات حسابك', 'اعمل كلمة سر عشان تدخل بعد كده بالإيميل وكلمة السر على طول، من غير ما تستنى لينك دخول في الإيميل.', 'account-settings') +
+    '<section class="card accountSettings">' +
+    '<h2>كلمة سر الدخول</h2>' +
+    '<p class="sub">حسابك: <b>' + esc(REAL.profile.display_name) + '</b> (' + (REAL.profile.role === 'coach' ? 'مدرب' : 'متدرب') + ')' +
+    (REAL.user.email ? ' • <span dir="ltr">' + esc(REAL.user.email) + '</span>' : '') + '</p>' +
+    '<p class="small" style="margin:8px 0">لو دخلت قبل كده بلينك الإيميل، اعمل كلمة سر هنا مرة واحدة. كلمة السر بتتحفظ عند Supabase بشكل آمن ومش بتظهر في التطبيق ولا بتتخزن على الجهاز.</p>' +
+    (REAL.passwordError ? '<div class="errBox">' + esc(REAL.passwordError) + '</div>' : '') +
+    (REAL.passwordMsg ? '<div class="okBox" style="margin-bottom:12px">' + esc(REAL.passwordMsg) + '</div>' : '') +
+    '<div class="row">' + passwordField('setPassword', 'كلمة سر جديدة', 'new-password', 1) +
+    passwordField('setPassword2', 'أكد كلمة السر', 'new-password', 1) + '</div>' +
+    '<p class="small" style="margin:0 0 10px">8 حروف على الأقل وفيها حروف وأرقام، وما تستخدمهاش في حسابات تانية.</p>' +
+    '<div class="row"><button class="btn pri" ' + (REAL.busy ? 'disabled ' : '') + A('realSetPassword') + '>احفظ كلمة السر</button>' +
+    '<button class="btn ghost" ' + A('realLogout') + '>تسجيل خروج</button></div>' +
+    '</section>';
+}
+const _vDashReal = vDash;
+vDash = function(){
+  return _vDashReal() + (REAL.profile && REAL.profile.role === 'coach' ? accountSettingsHtml() : '');
+};
+const _vTraineeSettings = vTrainee;
+vTrainee = function(){
+  const html = _vTraineeSettings();
+  return html + (REAL.profile && REAL.profile.role === 'trainee' ? accountSettingsHtml() : '');
+};
+
+/* ---------- custom coach exercises (private) ---------- */
+const CUSTOM_BUCKET = 'exercise-videos';
+const CUSTOM_VIDEO_MAX = 50 * 1024 * 1024; // Effective cap: Supabase project global file-size limit is currently 50MB.
+const CUSTOM_THUMB_MAX = 5 * 1024 * 1024;
+function customSetupError(err){
+  const m = String((err && (err.message || err.code)) || err || '');
+  return /custom_exercises|custom_exercise_shares|exercise-videos|bucket not found|relation .* does not exist|PGRST205|42P01/i.test(m);
+}
+function customErrAr(err){
+  if(customSetupError(err)) return 'لسه محتاج تفعيل تخزين الفيديوهات وجدول التمارين الخاصة في قاعدة البيانات — شغّل supabase/custom_exercises.sql الأول، وبعدها ارفع الفيديو تاني. التمرين ما اتحفظش بفيديو وهمي.';
+  const m = String((err && (err.message || err.code)) || err || '');
+  if(/row-level security|permission denied|42501/i.test(m)) return 'مش مسموح بالعملية دي — التمرين الخاص بيظهر ويتعدل من حساب المدرب صاحبه بس، والمتدرب يشوفه بس لو وصله في برنامجه أو مشاركة مباشرة.';
+  if(/payload too large|file size|exceeded/i.test(m)) return 'الفيديو أكبر من الحد المسموح (50 ميجا) — قصّه أو اضغطه لأقل من 50 ميجا وارفعه تاني.';
+  if(/mime|invalid.*type/i.test(m)) return 'نوع الملف مش مدعوم — ارفع فيديو MP4 أو MOV أو WebM.';
+  return errAr(err);
+}
+function mapCustomExercise(row, shares){
+  const steps = String(row.instructions || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  return {
+    id: 'custom:' + row.id, customId: row.id, coachId: row.coach_id,
+    custom: true, mine: !!(REAL.profile && row.coach_id === REAL.profile.id),
+    name: row.name, en: 'Custom exercise', muscle: row.muscle,
+    sub: row.sub_muscle || 'عام', equip: row.equipment || '—', level: row.level || 'متوسط',
+    target: row.target || 'تمرين خاص بالمدرب', steps: steps.length ? steps : [row.instructions],
+    instructions: row.instructions, mistakes: row.mistakes || '', breath: row.breathing_tempo || '',
+    easier: row.easier_alternative || '', harder: row.harder_alternative || '',
+    safety: row.safety_note || '', videoPath: row.video_path || null,
+    thumbnailPath: row.thumbnail_path || null, videoMime: row.video_mime || null,
+    videoSize: row.video_size_bytes || null, visibility: 'private',
+    sharedTraineeIds: (shares || []).filter(x => x.exercise_id === row.id).map(x => x.trainee_id)
+  };
+}
+async function loadCustomExercises(){
+  if(!REAL.sb || !REAL.profile) return;
+  try{
+    const {data, error} = await REAL.sb.from('custom_exercises').select('*').order('created_at', {ascending:false});
+    if(error) throw error;
+    let shares = [];
+    if(REAL.profile.role === 'coach'){
+      const sh = await REAL.sb.from('custom_exercise_shares').select('*').eq('coach_id', REAL.profile.id);
+      if(sh.error) throw sh.error;
+      shares = sh.data || [];
+    }
+    const mapped = (data || []).map(r => mapCustomExercise(r, shares));
+    const snapshots = (S.customExercises || []).filter(e => e.custom && !mapped.find(x => x.id === e.id));
+    S.customExercises = mapped.concat(snapshots);
+    S.customSetupNeeded = false;
+  }catch(err){
+    if(customSetupError(err)){ S.customSetupNeeded = true; return; }
+    throw err;
+  }
+}
+function fmtBytes(n){
+  if(!n) return '';
+  if(n < 1024 * 1024) return Math.round(n / 1024) + ' كيلوبايت';
+  return (n / 1024 / 1024).toFixed(1) + ' ميجا';
+}
+function customField(id, label, inner, hint){
+  return '<div class="field"><label class="f" for="' + id + '">' + label + '</label>' + inner +
+    (hint ? '<span class="small">' + hint + '</span>' : '') + '</div>';
+}
+function openCustomExerciseForm(editId, returnTo){
+  if(!REAL.profile || REAL.profile.role !== 'coach'){ toast('التمارين الخاصة بيعملها حساب المدرب بس'); return; }
+  const e = editId ? exById(editId) : null;
+  if(editId && (!e || !e.custom || !e.mine)){ toast('التمرين الخاص ده مش بتاعك أو مش موجود'); return; }
+  REAL.customDraft = {editId: e ? e.customId : null, returnTo: returnTo || 'lib',
+    videoFile:null, thumbFile:null, videoUrl:null, thumbUrl:null,
+    removeVideo:false, removeThumb:false, busy:false};
+  const muscles = MUSCLES.slice(1);
+  const subs = [...new Set(Object.values(SUBS).flat())];
+  const equips = [...new Set(EXERCISES.map(x => x.equip))];
+  const shared = e ? (e.sharedTraineeIds || []) : [];
+  openSheet('<div class="row"><div style="flex:1;min-width:160px"><h2 style="margin:0">' +
+    (e ? 'عدّل تمرينك الخاص' : 'اعمل تمرين من الصفر') + '</h2>' +
+    '<p class="sub" style="margin:6px 0 0">تمرين فاضي تمامًا وانت تملاه: اسم وتعليمات وفيديو من عندك لو متاح.</p></div>' +
+    '<button class="iconBtn" ' + A('closeSheet') + ' aria-label="إغلاق">✕</button></div>' +
+    '<div class="okBox" style="margin:12px 0"><b>خصوصية التمرين:</b> تمرين خاص بيك، مش ظاهر لأي مدرب تاني، والمتدرب يشوفه بس لو حطيته في برنامجه أو شاركته معاه هو بالذات.</div>' +
+    (S.customSetupNeeded ? '<div class="errBox">لسه محتاج تفعيل تخزين الفيديوهات وجدول التمارين الخاصة في قاعدة البيانات قبل الحفظ.</div>' : '') +
+    '<div class="customForm">' +
+    customField('ceName','اسم التمرين *','<input class="inp" id="ceName" placeholder="اكتب اسم التمرين زي ما تحب المتدرب يشوفه" value="' + esc(e ? e.name : '') + '">') +
+    '<div class="row">' +
+    customField('ceMuscle','العضلة *','<select class="inp" id="ceMuscle">' + muscles.map(m => '<option ' + (e && e.muscle === m ? 'selected' : '') + '>' + m + '</option>').join('') + '</select>') +
+    customField('ceSub','الجزء من العضلة','<input class="inp" id="ceSub" list="ceSubs" placeholder="مثال: علوي / بايسبس / جلوتس" value="' + esc(e ? e.sub : '') + '"><datalist id="ceSubs">' + subs.map(x => '<option value="' + esc(x) + '">').join('') + '</datalist>') +
+    '</div><div class="row">' +
+    customField('ceEquip','الأداة','<input class="inp" id="ceEquip" list="ceEquips" placeholder="مثال: دمبل / كابل / وزن الجسم" value="' + esc(e ? e.equip : '') + '"><datalist id="ceEquips">' + equips.map(x => '<option value="' + esc(x) + '">').join('') + '</datalist>') +
+    customField('ceLevel','المستوى','<select class="inp" id="ceLevel">' + ['مبتدئ','متوسط','متقدم'].map(x => '<option ' + (e && e.level === x ? 'selected' : '') + '>' + x + '</option>').join('') + '</select>') +
+    '</div>' +
+    customField('ceTarget','بيستهدف إيه؟','<input class="inp" id="ceTarget" placeholder="مثال: صدر علوي مع ثبات كتف" value="' + esc(e ? e.target : '') + '">') +
+    customField('ceInstructions','تعليمات الأداء *','<textarea class="inp" id="ceInstructions" rows="6" dir="rtl" placeholder="اكتب كل خطوة في سطر لوحدها…\nمثال:\nاقف ثابت وخد نفس\nانزل بتحكم\nاطلع واعصر العضلة">' + esc(e ? (e.instructions || (e.steps || []).join('\n')) : '') + '</textarea>','كل سطر هيظهر للمتدرب كخطوة مرقمة.') +
+    '<div class="row">' +
+    customField('ceMistakes','أخطاء شائعة','<textarea class="inp" id="ceMistakes" rows="3" dir="rtl" placeholder="إيه اللي المتدرب يخلي باله منه؟">' + esc(e ? e.mistakes : '') + '</textarea>') +
+    customField('ceBreath','التنفس والتيمبو','<textarea class="inp" id="ceBreath" rows="3" dir="rtl" placeholder="مثال: زفير وانت طالع، نزول 3 ثواني">' + esc(e ? e.breath : '') + '</textarea>') +
+    '</div><div class="row">' +
+    customField('ceEasier','بديل أسهل','<input class="inp" id="ceEasier" value="' + esc(e ? e.easier : '') + '">') +
+    customField('ceHarder','بديل أصعب','<input class="inp" id="ceHarder" value="' + esc(e ? e.harder : '') + '">') +
+    '</div>' +
+    customField('ceSafety','ملحوظة أمان','<textarea class="inp" id="ceSafety" rows="2" dir="rtl" placeholder="وقف لو في وجع مفصل…">' + esc(e ? e.safety : '') + '</textarea>') +
+    '<section class="card" style="padding:14px"><h3 style="margin-top:0">فيديو الشرح بتاعك</h3>' +
+    '<p class="sub">ارفع فيديو جاهز من موبايلك أو صوّر نفسك دلوقتي وارفعه مع التمرين. الحد الأقصى 50 ميجا؛ لو أكبر قصّه أو اضغطه لأقل من 50 ميجا الأول.</p>' +
+    '<div class="filePick">' +
+    '<label class="btn pri" for="ceVideoFile">ارفع فيديو من الموبايل</label>' +
+    '<label class="btn gold" for="ceVideoRecord">صوّر نفسك دلوقتي</label>' +
+    '<label class="btn" for="ceThumbFile">صورة مصغرة اختيارية</label></div>' +
+    '<input id="ceVideoFile" type="file" accept="video/*" hidden ' + ACh('customFile','video') + '>' +
+    '<input id="ceVideoRecord" type="file" accept="video/*" capture="environment" hidden ' + ACh('customFile','video') + '>' +
+    '<input id="ceThumbFile" type="file" accept="image/*" hidden ' + ACh('customFile','thumb') + '>' +
+    '<div id="ceMediaPreview" style="margin-top:12px">' +
+    (e && e.videoPath ? '<div class="noteBox">في فيديو خاص مرفق بالتمرين ده. تقدر تستبدله أو تشيله.</div><div class="row" style="margin-top:9px"><button class="btn sm" ' + A('customPreviewExisting') + '>عاين الفيديو الحالي</button><button class="btn sm danger" ' + A('customRemoveMedia','video') + '>شيل الفيديو</button></div>' : '<p class="small">لسه مفيش فيديو مختار. التمرين يقدر يتحفظ بالتعليمات بس، وتضيف الفيديو بعدين.</p>') +
+    '</div></section>' +
+    '<section class="card" style="padding:14px"><h3 style="margin-top:0">مشاركة مباشرة مع متدرب معين (اختياري)</h3>' +
+    '<p class="sub">اختار متدرب واحد أو أكتر بالاسم. مش هيتشارك تلقائيًا مع كل متدربينك، ومش هيظهر لأي مدرب تاني. ولو حطيته في برنامج متدرب، المتدرب ده هيشوفه حتى من غير مشاركة مباشرة.</p>' +
+    (trainees.length ? '<div class="shareList">' + trainees.map(t =>
+      '<label><input type="checkbox" class="ceShare" value="' + t.id + '" ' + (shared.includes(t.id) ? 'checked' : '') + '> شارك مع ' + esc(t.name) + ' بس</label>').join('') + '</div>'
+      : '<p class="small">لسه مفيش متدربين مرتبطين بيك. احفظ التمرين خاص بيك، وبعدين حطه في برنامج المتدرب اللي تختاره.</p>') +
+    '</section>' +
+    '<div id="ceSaveMsg"></div>' +
+    '<div class="row"><button class="btn pri" id="ceSaveBtn" style="flex:1;padding:15px" ' + A('saveCustomExercise') + '>' +
+    (e ? 'احفظ تعديل التمرين الخاص' : 'احفظ التمرين الخاص بيا') + '</button>' +
+    '<button class="btn ghost" ' + A('closeSheet') + '>إلغاء</button></div></div>');
+}
+function customMediaPreview(){
+  const d = REAL.customDraft, box = document.getElementById('ceMediaPreview');
+  if(!d || !box) return;
+  const parts = [];
+  if(d.videoFile) parts.push('<video class="customVideo" controls playsinline preload="metadata" src="' + d.videoUrl + '"></video>' +
+    '<p class="small" style="margin-top:8px">الفيديو المختار: ' + esc(d.videoFile.name) + ' • ' + fmtBytes(d.videoFile.size) +
+    '<span id="ceVideoDuration"></span></p><button class="btn sm danger" ' + A('customRemoveMedia','video') + '>شيل الفيديو المختار</button>');
+  else if(d.removeVideo) parts.push('<div class="noteBox">الفيديو الحالي هيتشال لما تحفظ.</div>');
+  if(d.thumbFile) parts.push('<img src="' + d.thumbUrl + '" alt="الصورة المصغرة المختارة" style="width:100%;max-height:220px;object-fit:contain;border-radius:16px;margin-top:10px">' +
+    '<p class="small">الصورة: ' + esc(d.thumbFile.name) + ' • ' + fmtBytes(d.thumbFile.size) + '</p>' +
+    '<button class="btn sm danger" ' + A('customRemoveMedia','thumb') + '>شيل الصورة</button>');
+  box.innerHTML = parts.length ? parts.join('') : '<p class="small">لسه مفيش فيديو مختار.</p>';
+  const v = box.querySelector('video');
+  if(v) v.addEventListener('loadedmetadata', () => {
+    const el = document.getElementById('ceVideoDuration');
+    if(el && isFinite(v.duration)) el.textContent = ' • المدة ' + Math.round(v.duration) + ' ثانية';
+  });
+}
+function customFileChosen(kind, input){
+  const d = REAL.customDraft; if(!d || !input.files || !input.files[0]) return;
+  const file = input.files[0];
+  if(kind === 'video'){
+    if(!/^video\//.test(file.type || '') && !/\.(mp4|mov|webm|m4v)$/i.test(file.name)){
+      toast('اختار ملف فيديو MP4 أو MOV أو WebM'); input.value = ''; return;
+    }
+    if(file.size > CUSTOM_VIDEO_MAX){
+      toast('الفيديو أكبر من 50 ميجا — قصّه أو اضغطه لأقل من 50 ميجا وارفعه تاني'); input.value = ''; return;
+    }
+    if(d.videoUrl) URL.revokeObjectURL(d.videoUrl);
+    d.videoFile = file; d.videoUrl = URL.createObjectURL(file); d.removeVideo = false;
+  }else{
+    if(!/^image\//.test(file.type || '')){ toast('اختار صورة للصورة المصغرة'); input.value = ''; return; }
+    if(file.size > CUSTOM_THUMB_MAX){ toast('الصورة أكبر من 5 ميجا — اختار صورة أصغر'); input.value = ''; return; }
+    if(d.thumbUrl) URL.revokeObjectURL(d.thumbUrl);
+    d.thumbFile = file; d.thumbUrl = URL.createObjectURL(file); d.removeThumb = false;
+  }
+  customMediaPreview();
+}
+function fileExt(file, fallback){
+  const m = String(file.name || '').toLowerCase().match(/\.([a-z0-9]{2,5})$/);
+  return m ? m[1] : fallback;
+}
+async function uploadCustomObject(path, file){
+  const {error} = await REAL.sb.storage.from(CUSTOM_BUCKET).upload(path, file, {
+    cacheControl: '3600', upsert: false, contentType: file.type || undefined
+  });
+  if(error) throw error;
+}
+async function removeCustomObjects(paths){
+  const clean = (paths || []).filter(Boolean);
+  if(clean.length) await REAL.sb.storage.from(CUSTOM_BUCKET).remove(clean);
+}
+async function saveCustomExercise(){
+  const d = REAL.customDraft;
+  if(!d || d.busy) return;
+  if(!REAL.profile || REAL.profile.role !== 'coach'){ toast('التمارين الخاصة بيعملها حساب المدرب بس'); return; }
+  const name = fieldVal('ceName'), muscle = fieldVal('ceMuscle'), instructions = fieldVal('ceInstructions');
+  if(name.length < 2){ toast('اكتب اسم التمرين الأول'); document.getElementById('ceName').focus(); return; }
+  if(!muscle){ toast('اختار العضلة'); return; }
+  if(instructions.length < 2){ toast('اكتب تعليمات الأداء عشان المتدرب يعرف يعمل التمرين'); document.getElementById('ceInstructions').focus(); return; }
+  const existing = d.editId ? exById('custom:' + d.editId) : null;
+  const exerciseId = d.editId || (crypto.randomUUID ? crypto.randomUUID() :
+    'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+      const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+    }));
+  const stamp = Date.now();
+  const videoPath = d.videoFile ? REAL.profile.id + '/' + exerciseId + '/video-' + stamp + '.' + fileExt(d.videoFile, 'mp4') : null;
+  const thumbPath = d.thumbFile ? REAL.profile.id + '/' + exerciseId + '/thumbnail-' + stamp + '.' + fileExt(d.thumbFile, 'jpg') : null;
+  const btn = document.getElementById('ceSaveBtn'), msg = document.getElementById('ceSaveMsg');
+  d.busy = true;
+  if(btn){ btn.disabled = true; btn.textContent = d.videoFile ? 'جاري رفع الفيديو وحفظ التمرين…' : 'جاري حفظ التمرين الخاص…'; }
+  if(msg) msg.innerHTML = '<div class="noteBox">بنحفظ التمرين خاص بيك' + (d.videoFile ? ' وبنرفع الفيديو لتخزين خاص' : '') + '… ما تقفلش الشاشة.</div>';
+  const uploaded = []; let metadataSaved = false;
+  try{
+    if(videoPath){ await uploadCustomObject(videoPath, d.videoFile); uploaded.push(videoPath); }
+    if(thumbPath){ await uploadCustomObject(thumbPath, d.thumbFile); uploaded.push(thumbPath); }
+    const row = {
+      id: exerciseId, coach_id: REAL.profile.id, name, muscle,
+      sub_muscle: fieldVal('ceSub') || 'عام', equipment: fieldVal('ceEquip') || null,
+      level: fieldVal('ceLevel') || 'متوسط', target: fieldVal('ceTarget') || null,
+      instructions, mistakes: fieldVal('ceMistakes') || null,
+      breathing_tempo: fieldVal('ceBreath') || null, safety_note: fieldVal('ceSafety') || null,
+      easier_alternative: fieldVal('ceEasier') || null, harder_alternative: fieldVal('ceHarder') || null,
+      alternatives: {easier: fieldVal('ceEasier') || '', harder: fieldVal('ceHarder') || ''},
+      video_path: videoPath || (d.removeVideo ? null : (existing ? existing.videoPath : null)),
+      video_mime: d.videoFile ? (d.videoFile.type || null) : (d.removeVideo ? null : (existing ? existing.videoMime : null)),
+      video_size_bytes: d.videoFile ? d.videoFile.size : (d.removeVideo ? null : (existing ? existing.videoSize : null)),
+      thumbnail_path: thumbPath || (d.removeThumb ? null : (existing ? existing.thumbnailPath : null)),
+      visibility: 'private'
+    };
+    let saved;
+    if(d.editId){
+      const {data, error} = await REAL.sb.from('custom_exercises').update(row)
+        .eq('id', exerciseId).eq('coach_id', REAL.profile.id).select('*').single();
+      if(error) throw error; saved = data;
+    }else{
+      const {data, error} = await REAL.sb.from('custom_exercises').insert(row).select('*').single();
+      if(error) throw error; saved = data;
+    }
+    metadataSaved = true;
+    const selected = [...document.querySelectorAll('.ceShare:checked')].map(x => x.value);
+    const del = await REAL.sb.from('custom_exercise_shares').delete()
+      .eq('exercise_id', exerciseId).eq('coach_id', REAL.profile.id);
+    if(del.error) throw del.error;
+    if(selected.length){
+      const ins = await REAL.sb.from('custom_exercise_shares').insert(selected.map(tid => ({
+        exercise_id: exerciseId, coach_id: REAL.profile.id, trainee_id: tid
+      })));
+      if(ins.error) throw ins.error;
+    }
+    const oldPaths = [];
+    if(existing && videoPath && existing.videoPath && existing.videoPath !== videoPath) oldPaths.push(existing.videoPath);
+    if(existing && d.removeVideo && existing.videoPath) oldPaths.push(existing.videoPath);
+    if(existing && thumbPath && existing.thumbnailPath && existing.thumbnailPath !== thumbPath) oldPaths.push(existing.thumbnailPath);
+    if(existing && d.removeThumb && existing.thumbnailPath) oldPaths.push(existing.thumbnailPath);
+    await removeCustomObjects(oldPaths);
+    await loadCustomExercises();
+    const savedExercise = exById('custom:' + saved.id);
+    const returnTo = d.returnTo;
+    REAL.customDraft = null;
+    toast('اتحفظ «' + name + '» كتمرين خاص بيك ✓ مش ظاهر لأي مدرب تاني');
+    if(returnTo === 'picker' && savedExercise){
+      if(pickReplace != null){
+        const it = S.builder.days[S.bDay].items[pickReplace];
+        it.exId = savedExercise.id; it.customSnapshot = customSnapshot(savedExercise);
+        pickReplace = null; closeSheet(); render();
+      }else{
+        addExercise(savedExercise.id); closeSheet();
+      }
+    }else if(returnTo === 'builder' && savedExercise){
+      closeSheet(); render();
+    }else{
+      render(); openExercise(savedExercise.id);
+    }
+  }catch(err){
+    if(!metadataSaved) await removeCustomObjects(uploaded);
+    const text = customErrAr(err);
+    if(msg) msg.innerHTML = '<div class="errBox">' + esc(text) + '</div>';
+    toast(text);
+  }finally{
+    d.busy = false;
+    if(btn && document.body.contains(btn)){ btn.disabled = false; btn.textContent = d.editId ? 'احفظ تعديل التمرين الخاص' : 'احفظ التمرين الخاص بيا'; }
+  }
+}
+async function deleteCustomExercise(id){
+  const e = exById(id);
+  if(!e || !e.custom || !e.mine){ toast('تقدر تحذف تمارينك الخاصة بس'); return; }
+  if(!confirm('تحذف «' + e.name + '» من تمارينك الخاصة؟ البرامج اللي اتبعتت قبل كده هتفضل محتفظة بنسخة التمرين، لكن الفيديو الخاص هيتشال.')) return;
+  const {error} = await REAL.sb.from('custom_exercises').delete()
+    .eq('id', e.customId).eq('coach_id', REAL.profile.id);
+  if(error){ toast(customErrAr(error)); return; }
+  await removeCustomObjects([e.videoPath, e.thumbnailPath]);
+  S.customExercises = S.customExercises.filter(x => x.id !== id);
+  closeSheet(); render(); toast('اتحذف التمرين الخاص من مكتبتك');
+}
+async function signedCustomUrl(path){
+  if(!path) return null;
+  const cached = REAL.customSignedUrls[path];
+  if(cached && cached.expiresAt > Date.now() + 60000) return cached.url;
+  const {data, error} = await REAL.sb.storage.from(CUSTOM_BUCKET).createSignedUrl(path, 3600);
+  if(error) throw error;
+  REAL.customSignedUrls[path] = {url: data.signedUrl, expiresAt: Date.now() + 3600000};
+  return data.signedUrl;
+}
+async function hydrateCustomVideo(e){
+  const box = document.getElementById('customVideoBox');
+  if(!box || !e || !e.videoPath) return;
+  try{
+    const [videoUrl, thumbUrl] = await Promise.all([
+      signedCustomUrl(e.videoPath),
+      e.thumbnailPath ? signedCustomUrl(e.thumbnailPath).catch(() => null) : Promise.resolve(null)
+    ]);
+    if(!document.body.contains(box)) return;
+    box.innerHTML = '<video class="customVideo" controls playsinline preload="metadata" src="' + esc(videoUrl) + '"' +
+      (thumbUrl ? ' poster="' + esc(thumbUrl) + '"' : '') + '></video>' +
+      '<p class="small" style="margin-top:8px">فيديو المدرب الخاص — رابط التشغيل مؤقت وخاص بيك.</p>';
+  }catch(err){
+    if(document.body.contains(box))
+      box.innerHTML = '<div class="errBox">الفيديو الخاص ما اشتغلش: ' + esc(customErrAr(err)) + '</div>';
+  }
+}
+const _openExercise = openExercise;
+openExercise = function(id, addToDay){
+  _openExercise(id, addToDay);
+  const e = exById(id);
+  if(e && e.custom && e.videoPath) hydrateCustomVideo(e);
+};
+
 /* ---------- actions ---------- */
 Object.assign(ACTIONS, {
+  openCustomExercise: (el, id, returnTo) => openCustomExerciseForm(id || null, returnTo || 'lib'),
+  customFile: (el, kind) => customFileChosen(kind, el),
+  customRemoveMedia: (el, kind) => {
+    const d = REAL.customDraft; if(!d) return;
+    if(kind === 'video'){ d.videoFile = null; d.removeVideo = true; if(d.videoUrl) URL.revokeObjectURL(d.videoUrl); d.videoUrl = null; }
+    else { d.thumbFile = null; d.removeThumb = true; if(d.thumbUrl) URL.revokeObjectURL(d.thumbUrl); d.thumbUrl = null; }
+    customMediaPreview();
+  },
+  customPreviewExisting: async () => {
+    const d = REAL.customDraft; if(!d || !d.editId) return;
+    const e = exById('custom:' + d.editId), box = document.getElementById('ceMediaPreview');
+    if(!e || !box) return;
+    box.innerHTML = '<div id="customVideoBox"><div class="noteBox">جاري تجهيز الفيديو الحالي…</div></div>';
+    hydrateCustomVideo(e);
+  },
+  saveCustomExercise: () => saveCustomExercise(),
+  deleteCustomExercise: (el, id) => deleteCustomExercise(id),
   realRole: (el, role) => { if(REAL.inviteToken){ REAL.authRole = 'trainee'; toast('لينك الدعوة بيفتح حساب متدرب بس'); return; } REAL.authRole = role; S.authError = ''; render(); },
   realLogoutInvite: () => logout(),
   realCopyInviteLink: () => {
@@ -654,23 +1214,32 @@ Object.assign(ACTIONS, {
       navigator.clipboard.writeText(link).then(done).catch(() => copyFallback(link, done, () => toast('النسخ ما اشتغلش — انسخ اللينك من شريط العنوان')));
     else copyFallback(link, done, () => toast('النسخ ما اشتغلش — انسخ اللينك من شريط العنوان'));
   },
-  realDismissInvite: () => {
-    REAL.inviteToken = null; REAL.inviteConflict = false; clearPendingInvite(); S.authError = '';
-    try{ history.replaceState(null, '', appBase()); }catch(e){}
-    render();
-  },
+  realCancelInvite: () => cancelPendingInvite(),
+  realDismissInvite: () => cancelPendingInvite(),
   realSendEmail: () => signInEmail(),
+  realAuthMode: (el, mode) => { captureAuthDraft(); REAL.authMode = mode; S.authError = ''; REAL.authMsg = ''; render(); },
+  realPasswordLogin: () => signInPassword(),
+  realPasswordSignup: () => signUpPassword(),
+  realSetPassword: () => setAccountPassword(),
+  realTogglePassword: (el, id) => {
+    const input = document.getElementById(id);
+    if(!input) return;
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    el.textContent = show ? 'إخفاء' : 'إظهار';
+    input.focus();
+  },
   realSaveProfile: async () => { if(await saveProfile(null)) loadAccount(true); },
   realLogout: () => logout(),
   realRefresh: () => loadAccount(true),
   realRedeemManual: async () => {
     const code = extractInviteToken(fieldVal('realInviteCode2'));
-    if(!code){ toast('الصق رسالة الدعوة أو اللينك أو الكود الأول'); return; }
+    if(!code){ toast('كود الدعوة مش بصيغة صح — الصق رسالة الدعوة أو اللينك كامل زي ما وصلك'); return; }
     REAL.inviteToken = code; savePendingInvite({token: code, role:'trainee'});
     if(await redeemInvite(code)) loadAccount(true); else render();
   },
-  coachQuick: () => { REAL.authRole = 'coach'; render(); },
-  coachReturn: () => { REAL.authRole = 'coach'; render(); },
+  coachQuick: () => { if(REAL.inviteToken){ REAL.authRole = 'trainee'; toast('لينك الدعوة بيفتح حساب متدرب بس — الغي الدعوة الأول لو عايز تدخل كمدرب'); render(); return; } REAL.authRole = 'coach'; render(); },
+  coachReturn: () => { if(REAL.inviteToken){ REAL.authRole = 'trainee'; toast('لينك الدعوة بيفتح حساب متدرب بس — الغي الدعوة الأول لو عايز تدخل كمدرب'); render(); return; } REAL.authRole = 'coach'; render(); },
   traineeQuick: () => { REAL.authRole = 'trainee'; render(); },
   traineeReturn: () => { REAL.authRole = 'trainee'; render(); },
   switchAccount: () => logout(),
@@ -701,7 +1270,12 @@ Object.assign(ACTIONS, {
 });
 document.addEventListener('keydown', function(e){
   if(e.key !== 'Enter') return;
-  if(e.target && e.target.id === 'realEmail'){ e.preventDefault(); signInEmail(); }
+  if(e.target && e.target.id === 'realEmail' && REAL.authMode === 'magic'){ e.preventDefault(); signInEmail(); }
+  if(e.target && (e.target.id === 'realPassword' || e.target.id === 'realPassword2')){
+    e.preventDefault();
+    if(REAL.authMode === 'signup') signUpPassword(); else signInPassword();
+  }
+  if(e.target && (e.target.id === 'setPassword' || e.target.id === 'setPassword2')){ e.preventDefault(); setAccountPassword(); }
   if(e.target && e.target.id === 'realInviteCode2'){ e.preventDefault(); ACTIONS.realRedeemManual(); }
 });
 
