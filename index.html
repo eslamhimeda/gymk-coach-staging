@@ -612,9 +612,10 @@ body.sheet-open .installBanner{display:none!important}
 <body>
 <aside class="rail" id="sideRail" aria-label="أقسام التطبيق"></aside>
 <div id="sidePanelWrap"></div>
-<div class="versionBadge" id="appVersionBadge"><span>نسخة 27-12 إصلاح المكتبة ٢</span><button type="button" id="appUpdateBtn">تحديث</button></div>
+<div class="versionBadge" id="appVersionBadge"><span>نسخة 27-12 إصلاح المكتبة ٣</span><button type="button" id="appUpdateBtn">تحديث</button></div>
 <div class="wrap">
  <div class="pickerError" id="pickerError" role="alert" hidden><b>قائمة التمارين ما فتحتش</b><p id="pickerErrorText">حصلت مشكلة أثناء فتح المكتبة. دوس إعادة المحاولة، ولو ظهرت الرسالة دي تاني ابعت سكرين شوت وهي باينة.</p><button type="button" class="btn pri sm" onclick="return window.gymkRetryPicker(event)">إعادة المحاولة</button></div>
+ <div class="pickerError" id="actionError" role="alert" hidden><b id="actionErrorTitle">الزرار ما كملش</b><p id="actionErrorText">حصلت مشكلة أثناء تنفيذ الزرار. ابعت سكرين شوت وهي باينة مع علامة النسخة فوق.</p><button type="button" class="btn pri sm" onclick="document.getElementById('actionError').hidden=true">تمام، فهمت</button></div>
  <main id="app"><p class="sub" style="text-align:center;padding:44px 0">جاري تحميل لوحة المدرب…</p></main>
 </div>
 <div class="overlay" id="overlay"><div class="sheet" id="sheet"></div></div>
@@ -1029,10 +1030,11 @@ function railPanel(key){
   ch('الاعتماد والإضافة','ضيفه كمتدرب وابدأ خطته',A('railGo','assess','as-approve'))]};
  if(key==='trainees')return {icon:'users',title:'المتدربين',desc:trainees.length+' متدرب — اختار واحد للمتابعة',choices:
   [ch('كل المتدربين','',A('railGo','dash','dash-trainees'),1)].concat(
-   trainees.map(t=>{const a=window.GYMK_TRAINEE_ALERT?window.GYMK_TRAINEE_ALERT(t.id):null;return ch((a&&a.count?'<span class="redDot small" aria-hidden="true"></span>':'')+esc(t.name),(a&&a.irregularity.irregular?'غير منتظم: '+a.irregularity.reasons.join(' • '):t.goal+' • التزام '+t.adherence+'٪ • '+t.program.name),A('railTrainee',t.id))}))};
- if(key==='lib')return {icon:'lib',title:'مكتبة التمارين',desc:EXERCISES.length+' تمرين — اختار العضلة على طول',choices:
+   trainees.map(t=>{const a=window.GYMK_TRAINEE_ALERT?window.GYMK_TRAINEE_ALERT(t.id):null;return ch((a&&a.count?'<span class="redDot small" aria-hidden="true"></span>':'')+esc(t.name),(a&&a.irregularity.irregular?'غير منتظم: '+a.irregularity.reasons.join(' • '):(t.goal||'هدف غير محدد')+' • التزام '+(t.adherence||0)+'٪ • '+((t.program&&t.program.name)||'لسه من غير جدول')),A('railTrainee',t.id))}))};
+ if(key==='lib'){const all=pickerExercises();const counts={};all.forEach(e=>counts[e.muscle]=(counts[e.muscle]||0)+1);
+  return {icon:'lib',title:'مكتبة التمارين',desc:all.length+' تمرين — اختار العضلة على طول',choices:
   [ch('كل التمارين',all.length+' تمرين مشروح خطوة بخطوة',A('railLib','الكل'),1)].concat(
-   MUSCLES.slice(1).map(m=>ch(m,(counts[m]||0)+' تمرين — '+(SUBS[m]||[]).join('، '),A('railLib',m),0,m)))};
+   MUSCLES.slice(1).map(m=>ch(m,(counts[m]||0)+' تمرين — '+(SUBS[m]||[]).join('، '),A('railLib',m),0,m)))};}
  if(key==='builder')return {icon:'builder',title:'منشئ البرامج',desc:'جدول كل عميل باختيارك انت — فاضي لحد ما تعمله',choices:[
   ch('افتح المنشئ','',A('railGo','builder','b-start'),1),
   ch('بيانات البرنامج','الاسم والهدف والمدة وعدد الأيام',A('railGo','builder','b-info')),
@@ -2824,17 +2826,32 @@ const ACTIONS={
  openCustomExercise:()=>toast('سجل دخول كمدرب الأول عشان تعمل تمرين خاص'),
  deleteCustomExercise:()=>toast('سجل دخول كمدرب الأول')
 };
+function actionLabel(el){
+ const raw=(el.getAttribute&&el.getAttribute('aria-label'))||el.innerText||el.textContent||el.value||el.dataset.act||'زرار';
+ return String(raw).replace(/\s+/g,' ').trim().slice(0,90)||'زرار';
+}
+function hideActionError(){const box=document.getElementById('actionError');if(box)box.hidden=true}
+function showActionError(el,err){
+ const label=actionLabel(el),act=el.dataset.act||'unknown';
+ const reason=err&&err.message?String(err.message).slice(0,140):'سبب غير معروف';
+ const box=document.getElementById('actionError'),title=document.getElementById('actionErrorTitle'),txt=document.getElementById('actionErrorText');
+ if(title)title.textContent='زرار «'+label+'» ما كملش';
+ if(txt)txt.textContent='الحركة: '+act+' — السبب: '+reason+'. ابعت سكرين شوت وهي باينة مع علامة النسخة فوق عشان نصلح السبب نفسه.';
+ if(box){box.hidden=false;try{box.scrollIntoView({behavior:'smooth',block:'start'})}catch(e){box.scrollIntoView()}}
+ toast('زرار «'+label+'» ما كملش — شوف رسالة الخطأ فوق');
+}
 function dispatch(ev){
  const t=ev.target;
  const el=(t&&t.closest)?t.closest('[data-act]'):null;
  if(!el||el.dataset.ev!==ev.type||el.disabled)return;
  const fn=ACTIONS[el.dataset.act];
- if(!fn)return;
+ if(!fn){showActionError(el,new Error('الحركة غير معرفة في التطبيق'));return}
  let args=[];
  try{args=JSON.parse(el.dataset.args||'[]')}catch(e){args=[]}
+ hideActionError();
  try{const out=fn.apply(null,[el].concat(args));
-  if(out&&typeof out.catch==='function')out.catch(function(err){console.error('GYMK Coach action failed',el.dataset.act,err);if(el.dataset.act==='openPicker')showPickerError(err);toast('الزرار ده ما كملش — حدّث الصفحة مرة واحدة وجرب تاني')});
- }catch(err){console.error('GYMK Coach action failed',el.dataset.act,err);if(el.dataset.act==='openPicker')showPickerError(err);toast('الزرار ده ما كملش — حدّث الصفحة مرة واحدة وجرب تاني')}
+  if(out&&typeof out.catch==='function')out.catch(function(err){console.error('GYMK Coach action failed',el.dataset.act,err);if(el.dataset.act==='openPicker')showPickerError(err);showActionError(el,err)});
+ }catch(err){console.error('GYMK Coach action failed',el.dataset.act,err);if(el.dataset.act==='openPicker')showPickerError(err);showActionError(el,err)}
 }
 document.addEventListener('click',function(ev){
  if(window.innerWidth<900&&S.account&&(S.railOpen||S.railSection)&&ev.target&&ev.target.closest&&ev.target.closest('.wrap')){
@@ -2940,7 +2957,7 @@ render();
   function reloadForUpdate(){
     try {
       var url = new URL(window.location.href);
-      url.searchParams.set('v','20261227-picker-direct2');
+      url.searchParams.set('v','20261227-picker-master3');
       window.location.replace(url.toString());
     } catch(e){ window.location.reload(); }
   }
@@ -2959,7 +2976,7 @@ render();
   }
   if('serviceWorker' in navigator && /^https?:$/.test(window.location.protocol)){
     var hadController = !!navigator.serviceWorker.controller;
-    var updateReloadKey = 'gymk_coach_sw_reload_20261227_picker_direct2';
+    var updateReloadKey = 'gymk_coach_sw_reload_20261227_picker_master3';
     function reloadOnceForNewWorker(){
       if(!hadController) return;
       try {
@@ -2972,7 +2989,7 @@ render();
     navigator.serviceWorker.addEventListener('message', function(event){
       if(event.data && event.data.type === 'GYMK_SW_UPDATED') reloadOnceForNewWorker();
     });
-    navigator.serviceWorker.register('sw.js?v=20261227-picker-direct2', { scope: './', updateViaCache: 'none' }).then(function(registration){
+    navigator.serviceWorker.register('sw.js?v=20261227-picker-master3', { scope: './', updateViaCache: 'none' }).then(function(registration){
       swRegistration = registration;
       function activateWaiting(){
         if(registration.waiting){
@@ -3003,8 +3020,8 @@ render();
   }
 })();
 </script>
-<script src="config.js?v=20261227-picker-direct2"></script>
+<script src="config.js?v=20261227-picker-master3"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="real.js?v=20261227-picker-direct2"></script>
+<script src="real.js?v=20261227-picker-master3"></script>
 </body>
 </html>
