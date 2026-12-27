@@ -158,11 +158,11 @@ label.f{display:block;font-size:12px;font-weight:800;color:var(--mut);margin-bot
 .sideGlyph{width:42px;height:42px;flex:none;border-radius:13px;display:grid;place-items:center;
  background:linear-gradient(135deg,rgba(139,92,246,.4),rgba(34,211,238,.16));border:1px solid var(--line)}
 /* modal sheet */
-.overlay{position:fixed;inset:0;z-index:60;background:rgba(4,6,20,.72);backdrop-filter:blur(4px);display:none;align-items:flex-end;justify-content:center}
+.overlay{position:fixed;inset:0;z-index:100;background:rgba(4,6,20,.72);backdrop-filter:blur(4px);display:none;align-items:flex-end;justify-content:center}
 .overlay.open{display:flex}
 .overlay:not(.open){pointer-events:none}
 .sheet{background:linear-gradient(180deg,#181444,#0d1130);border:1px solid var(--line);border-bottom:0;border-radius:26px 26px 0 0;
- width:100%;max-width:760px;max-height:92vh;overflow-y:auto;padding:18px 16px calc(22px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
+ width:100%;max-width:760px;max-height:94dvh;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding:18px 16px calc(22px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
  animation:up .28s ease}
 @media(min-width:720px){.overlay{align-items:center;padding:20px}.sheet{border-radius:26px;border-bottom:1px solid var(--line)}}
 @keyframes up{from{transform:translateY(34px);opacity:.4}to{transform:none;opacity:1}}
@@ -576,6 +576,8 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 /* PWA install — same app/icon for Master, coach and trainee */
 .installBanner{position:fixed;z-index:85;left:12px;right:80px;bottom:calc(14px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));max-width:560px;margin-inline:auto;padding:13px 14px;border-radius:20px;border:1px solid rgba(196,181,253,.45);background:linear-gradient(140deg,rgba(30,27,75,.96),rgba(76,29,149,.94));box-shadow:0 18px 44px rgba(0,0,0,.45),0 0 28px rgba(139,92,246,.28);backdrop-filter:blur(12px);display:none}
 .installBanner.show{display:block}
+body.sheet-open .installBanner{display:none!important}
+.pickerHead{display:flex;align-items:flex-start;gap:10px}.pickerHead h2{flex:1;min-width:0}.pickRow .btn{min-height:44px}
 .installBanner h2{font-size:15px;margin:0 0 4px}
 .installBanner p{font-size:12.5px;line-height:1.65;color:#ddd6fe;margin:0 0 10px}
 .installBanner .row{gap:8px}
@@ -1074,8 +1076,7 @@ function renderRail(){
   '</span><span class="railLbl">'+(S.railOpen?'تصغير':'الأقسام')+'</span></button>';
  const rail=$('#sideRail');rail.className='rail'+(S.railOpen?' open':'');rail.innerHTML=h;
  const wrap=$('#sidePanelWrap');
- if(!S.railSection){wrap.innerHTML=(S.railOpen&&window.innerWidth<900)
-  ?'<div class="sideScrim" '+A('railToggle')+'></div>':'';return}
+ if(!S.railSection){wrap.innerHTML='';return}
  const p=railPanel(S.railSection);
  wrap.innerHTML='<div class="sideScrim" '+A('railClose')+'></div>'+
   '<div class="sidePanel" role="dialog" aria-label="'+p.title+'">'+
@@ -1089,8 +1090,7 @@ function renderRail(){
 function railToggle(){S.railOpen=!S.railOpen;
  $('#sideRail').classList.toggle('open',S.railOpen);
  document.body.classList.toggle('rail-open',S.railOpen);
- if(!S.railSection)$('#sidePanelWrap').innerHTML=(S.railOpen&&window.innerWidth<900)
-  ?'<div class="sideScrim" '+A('railToggle')+'></div>':'';
+ if(!S.railSection)$('#sidePanelWrap').innerHTML='';
  const t=$('#sideRail .railToggle');
  if(t){t.setAttribute('aria-expanded',S.railOpen);
   t.setAttribute('aria-label',S.railOpen?'صغّر السايدبار':'كبّر السايدبار واظهر أسماء الأقسام');
@@ -1523,8 +1523,8 @@ function libGrid(list){
 function refreshLib(){const g=$('#libGrid');if(g)g.innerHTML=libGrid(libFiltered())}
 /* ===== شرح التمرين ===== */
 let demoTimer=null;
-function openSheet(html){$('#sheet').innerHTML='<div class="grab"></div>'+html;$('#overlay').classList.add('open');$('#sheet').scrollTop=0}
-function closeSheet(){$('#overlay').classList.remove('open');clearInterval(demoTimer);pickReplace=null}
+function openSheet(html){S.railSection=null;if(window.innerWidth<900)S.railOpen=false;renderRail();document.body.classList.add('sheet-open');$('#sheet').innerHTML='<div class="grab"></div>'+html;$('#overlay').classList.add('open');$('#sheet').scrollTop=0}
+function closeSheet(){$('#overlay').classList.remove('open');document.body.classList.remove('sheet-open');clearInterval(demoTimer);pickReplace=null}
 function openExercise(id,addToDay){
  const e=exById(id);
  const sameSub=allExercises().filter(x=>x.muscle===e.muscle&&x.sub===e.sub&&x.id!==e.id);
@@ -1657,27 +1657,50 @@ function deleteDay(){const p=S.builder;if(p.days.length<=1){toast('لازم يف
 function saveTemplate(){S.templates.push(clone(S.builder));render();toast('اتحفظ «'+S.builder.name+'» كقالب تقدر تعيد استخدامه')}
 /* منتقي التمارين — إضافة تمرين من اختيار المدرب، أو تبديل تمرين مقترح بغيره */
 let pickQ='',pickMuscle='الكل',pickSub='الكل',pickReplace=null;
-function openPicker(replaceIdx){pickQ='';pickMuscle='الكل';pickSub='الكل';const all=allExercises();const counts={};all.forEach(e=>counts[e.muscle]=(counts[e.muscle]||0)+1);
- pickReplace=(typeof replaceIdx==='number')?replaceIdx:null;
- const cur=pickReplace!=null?exById(S.builder.days[S.bDay].items[pickReplace].exId):null;
- openSheet('<h2>'+(cur?'بدّل «'+cur.name+'» بتمرين من اختيارك':'ضيف تمرين انت عايزه لليوم الحالي')+'</h2>'+
- '<p class="sub" style="margin-bottom:12px">'+(cur?'اختار أي بديل يعجبك من المكتبة — المجموعات والعدات والراحة هيفضلوا زي ما ظبطتهم، وتقدر تعدّلهم بعدين.':'اختار من مكتبة فيها '+allExercises().length+' تمرين، أي عضلة وأي أداة — مش لازم تمشي على اقتراح حد. افتح الشرح الأول لو حابب قبل ما تضيف.')+'</p>'+
-  '<button class="btn pri" style="width:100%;margin-bottom:12px" '+A('openCustomExercise','','picker')+'>+ اعمل تمرين من الصفر — اسم وتعليمات وفيديو من عندك</button><p class="small" style="margin-bottom:12px">تمرين خاص بيك، مش ظاهر لأي مدرب تاني، والمتدرب يشوفه بس لو حطيته في برنامجه أو شاركته معاه هو بالذات.</p><input class="inp" placeholder="ابحث بالاسم أو العضلة أو الأداة…" '+AIn('pickSearch')+' aria-label="بحث">'+
- '<label class="f" style="margin-top:12px">أ — العضلة</label><div class="row" style="margin-bottom:10px">'+MUSCLES.map(m=>'<button class="chip pk-chip '+(m==='الكل'?'on':'')+'" data-m="'+m+'" '+A('pickMuscle',m)+'>'+m+(m==='الكل'?' ('+all.length+')':' ('+(counts[m]||0)+')')+'</button>').join('')+'</div>'+
- '<label class="f">ب — الجزء من العضلة</label><div class="row" id="pickSubs" style="margin-bottom:12px">'+pickSubsHtml()+'</div>'+
- '<div id="pickList" class="grid" style="gap:9px"></div>');
- refreshPicker();
+function pickerText(v,fallback){return String(v==null||v===''?(fallback||''):v)}
+function pickerExercise(e){
+ if(!e||typeof e!=='object')return null;
+ const out=Object.assign({},e);
+ out.id=pickerText(out.id);out.name=pickerText(out.name,'تمرين من غير اسم');
+ out.en=pickerText(out.en,'Custom exercise');out.muscle=pickerText(out.muscle,'كارديو');
+ out.sub=pickerText(out.sub,'عام');out.equip=pickerText(out.equip,'—');
+ out.level=pickerText(out.level,'متوسط');out.target=pickerText(out.target,'تمرين خاص بالمدرب');
+ return out.id?out:null;
+}
+function pickerExercises(){return allExercises().map(pickerExercise).filter(Boolean).sort((a,b)=>(b.custom?1:0)-(a.custom?1:0))}
+function openPicker(replaceIdx){
+ try{
+  const day=S.builder&&Array.isArray(S.builder.days)?S.builder.days[S.bDay]:null;
+  if(!day||!Array.isArray(day.items))throw new Error('builder day is not ready');
+  pickQ='';pickMuscle='الكل';pickSub='الكل';
+  const all=pickerExercises();const counts={};all.forEach(e=>counts[e.muscle]=(counts[e.muscle]||0)+1);
+  pickReplace=(typeof replaceIdx==='number'&&day.items[replaceIdx])?replaceIdx:null;
+  const cur=pickReplace!=null?pickerExercise(exById(day.items[pickReplace].exId)):null;
+  openSheet('<div class="pickerHead"><h2>'+(cur?'بدّل «'+esc(cur.name)+'» بتمرين من اختيارك':'ضيف تمرين انت عايزه لليوم الحالي')+'</h2>'+
+  '<button class="iconBtn" '+A('closeSheet')+' aria-label="إغلاق قائمة التمارين">✕</button></div>'+
+  '<p class="sub" style="margin-bottom:12px">'+(cur?'اختار أي بديل يعجبك من المكتبة — المجموعات والعدات والراحة هيفضلوا زي ما ظبطتهم، وتقدر تعدّلهم بعدين.':'اختار من مكتبة فيها '+all.length+' تمرين، أي عضلة وأي أداة — مش لازم تمشي على اقتراح حد. افتح الشرح الأول لو حابب قبل ما تضيف.')+'</p>'+
+   '<button class="btn pri" style="width:100%;margin-bottom:12px" '+A('openCustomExercise','','picker')+'>+ اعمل تمرين من الصفر — اسم وتعليمات وفيديو من عندك</button><p class="small" style="margin-bottom:12px">تمرين خاص بيك، مش ظاهر لأي مدرب تاني، والمتدرب يشوفه بس لو حطيته في برنامجه أو شاركته معاه هو بالذات.</p><input class="inp" placeholder="ابحث بالاسم أو العضلة أو الأداة…" '+AIn('pickSearch')+' aria-label="بحث">'+
+  '<label class="f" style="margin-top:12px">أ — العضلة</label><div class="row" style="margin-bottom:10px">'+MUSCLES.map(m=>'<button class="chip pk-chip '+(m==='الكل'?'on':'')+'" data-m="'+esc(m)+'" '+A('pickMuscle',m)+'>'+esc(m)+(m==='الكل'?' ('+all.length+')':' ('+(counts[m]||0)+')')+'</button>').join('')+'</div>'+
+  '<label class="f">ب — الجزء من العضلة</label><div class="row" id="pickSubs" style="margin-bottom:12px">'+pickSubsHtml()+'</div>'+
+  '<div id="pickList" class="grid" style="gap:9px"></div>');
+  refreshPicker();
+  if(!$('#overlay').classList.contains('open'))throw new Error('picker overlay did not open');
+ }catch(err){
+  console.error('GYMK Coach exercise picker failed',err);
+  closeSheet();
+  toast('قائمة التمارين ما فتحتش — حدّث الصفحة مرة واحدة وجرب تاني، ولو وقفت ابعت سكرين شوت');
+ }
 }
 function pickSubsHtml(){
  if(pickMuscle==='الكل')return '<span class="small">اختار عضلة الأول عشان تظهر أجزاؤها — مثال: ذراعين فيها بايسبس وترايسبس وساعد.</span>';
- return ['الكل'].concat(SUBS[pickMuscle]||[]).map(x=>'<button class="chip pk-sub '+(pickSub===x?'on':'')+'" data-m="'+x+'" '+A('pickSub',x)+'>'+(x==='الكل'?'كل '+pickMuscle:x+' ('+allExercises().filter(e=>e.muscle===pickMuscle&&e.sub===x).length+')')+'</button>').join('')}
+ return ['الكل'].concat(SUBS[pickMuscle]||[]).map(x=>'<button class="chip pk-sub '+(pickSub===x?'on':'')+'" data-m="'+esc(x)+'" '+A('pickSub',x)+'>'+(x==='الكل'?'كل '+esc(pickMuscle):esc(x)+' ('+pickerExercises().filter(e=>e.muscle===pickMuscle&&e.sub===x).length+')')+'</button>').join('')}
 function refreshPicker(){
- const list=allExercises().filter(e=>(pickMuscle==='الكل'||e.muscle===pickMuscle)&&(pickSub==='الكل'||e.sub===pickSub)&&(e.name.includes(pickQ)||e.sub.includes(pickQ)||e.en.toLowerCase().includes(pickQ.toLowerCase())||e.target.includes(pickQ)||e.equip.includes(pickQ)));
+ const q=pickerText(pickQ).trim().toLowerCase();const list=pickerExercises().filter(e=>(pickMuscle==='الكل'||e.muscle===pickMuscle)&&(pickSub==='الكل'||e.sub===pickSub)&&(!q||e.name.toLowerCase().includes(q)||e.sub.toLowerCase().includes(q)||e.en.toLowerCase().includes(q)||e.target.toLowerCase().includes(q)||e.equip.toLowerCase().includes(q)));
  const el=$('#pickList');if(!el)return;
  const shown=list.slice(0,40);
  el.innerHTML=list.length?('<p class="small">'+list.length+' تمرين مطابق'+(list.length>shown.length?' — بنعرض أول '+shown.length+'، فلتر بالعضلة أو ابحث عشان توصل أسرع':'')+'</p>')+
  shown.map(e=>'<div class="pickRow"><div class="exGlyph" style="width:44px;height:44px">'+glyph(e.muscle,26)+'</div>'+
- '<div style="flex:1;min-width:120px"><h3 style="margin:0;font-size:14px">'+e.name+'</h3><span class="small">'+e.muscle+' • '+e.sub+' • '+e.equip+' • '+e.level+'</span></div>'+
+  '<div style="flex:1;min-width:120px"><h3 style="margin:0;font-size:14px">'+esc(e.name)+'</h3><span class="small">'+esc(e.muscle)+' • '+esc(e.sub)+' • '+esc(e.equip)+' • '+esc(e.level)+'</span></div>'+
  '<button class="btn sm ghost" '+A('openExercise',e.id,true)+'>الشرح</button>'+
  '<button class="btn pri sm" '+A('addExerciseClose',e.id)+'>'+(pickReplace!=null?'بدّل بيه ⇄':'ضيف +')+'</button></div>').join('')
  :'<p class="sub" style="text-align:center;padding:16px">مفيش نتائج مطابقة.</p>';
@@ -2673,7 +2696,9 @@ const ACTIONS={
  closeSheet:()=>closeSheet(),
  playDemo:()=>playDemo(),
  addExerciseClose:(el,id)=>{
-  if(pickReplace!=null){const it=S.builder.days[S.bDay].items[pickReplace];
+  const day=S.builder&&S.builder.days?S.builder.days[S.bDay]:null;
+  if(!day||!Array.isArray(day.items)){closeSheet();toast('اليوم الحالي مش جاهز — افتح جدول المتدرب وجرب تاني');return}
+  if(pickReplace!=null&&day.items[pickReplace]){const it=day.items[pickReplace];
    const old=exById(it.exId).name;it.exId=id;const snap=customSnapshot(exById(id));if(snap)it.customSnapshot=snap;else delete it.customSnapshot;render();closeSheet();
    toast('اتبدل «'+old+'» بـ «'+exById(id).name+'» — المجموعات والعدات زي ما هي، عدّلها لو حابب')}
   else{addExercise(id);closeSheet()}},
@@ -2769,8 +2794,15 @@ function dispatch(ev){
  if(!fn)return;
  let args=[];
  try{args=JSON.parse(el.dataset.args||'[]')}catch(e){args=[]}
- fn.apply(null,[el].concat(args));
+ try{const out=fn.apply(null,[el].concat(args));
+  if(out&&typeof out.catch==='function')out.catch(function(err){console.error('GYMK Coach action failed',el.dataset.act,err);toast('الزرار ده ما كملش — حدّث الصفحة مرة واحدة وجرب تاني')});
+ }catch(err){console.error('GYMK Coach action failed',el.dataset.act,err);toast('الزرار ده ما كملش — حدّث الصفحة مرة واحدة وجرب تاني')}
 }
+document.addEventListener('click',function(ev){
+ if(window.innerWidth<900&&S.account&&S.railOpen&&ev.target&&ev.target.closest&&ev.target.closest('.wrap')){
+  S.railOpen=false;renderRail();
+ }
+},true);
 document.addEventListener('click',dispatch);
 document.addEventListener('input',dispatch);
 document.addEventListener('change',dispatch);
@@ -2861,16 +2893,42 @@ render();
   window.setTimeout(showBanner, 1800);
 
   if('serviceWorker' in navigator && /^https?:$/.test(window.location.protocol)){
+    var hadController = !!navigator.serviceWorker.controller;
+    var updateReloadKey = 'gymk_coach_sw_reload_20261227_picker_touch1';
+    navigator.serviceWorker.addEventListener('controllerchange', function(){
+      if(!hadController) return;
+      try {
+        if(sessionStorage.getItem(updateReloadKey) === '1') return;
+        sessionStorage.setItem(updateReloadKey, '1');
+      } catch(e){}
+      window.location.reload();
+    });
     window.addEventListener('load', function(){
-      navigator.serviceWorker.register('sw.js', { scope: './' }).then(function(registration){
-        registration.update().catch(function(){});
+      navigator.serviceWorker.register('sw.js', { scope: './', updateViaCache: 'none' }).then(function(registration){
+        function activateWaiting(){
+          if(registration.waiting) registration.waiting.postMessage({type:'SKIP_WAITING'});
+        }
+        registration.addEventListener('updatefound', function(){
+          var worker = registration.installing;
+          if(!worker) return;
+          worker.addEventListener('statechange', function(){
+            if(worker.state === 'installed' && navigator.serviceWorker.controller) activateWaiting();
+          });
+        });
+        activateWaiting();
+        function checkForUpdate(){ registration.update().then(activateWaiting).catch(function(){}); }
+        checkForUpdate();
+        window.addEventListener('focus', checkForUpdate);
+        document.addEventListener('visibilitychange', function(){
+          if(document.visibilityState === 'visible') checkForUpdate();
+        });
       }).catch(function(){});
     });
   }
 })();
 </script>
-<script src="config.js"></script>
+<script src="config.js?v=20261227-picker-touch1"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="real.js?v=20261226-mobile-picker-send1"></script>
+<script src="real.js?v=20261227-picker-touch1"></script>
 </body>
 </html>
