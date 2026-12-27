@@ -1801,33 +1801,51 @@ addCoachNote = async function(id){
   if(error){ toast('الملحوظة ما اتحفظتش — ' + errAr(error)); return; }
   _addCoachNote(id);
 };
-assessAdd = function(){
+function savePendingAssessment(){
   const a = assessCalc();
-  if(!a){ toast('دخّل وزن وطول وعمر منطقيين الأول'); return; }
+  if(!a){ toast('دخّل وزن وطول وعمر منطقيين الأول'); return null; }
   const p = S.assess, name = (p.name || '').trim() || 'عميل جديد';
+  const whatsapp = String(p.whatsapp || '').trim();
   const list = pendingAssessments().filter(x => x.name !== name);
-  list.push({name, goal: a.goal, level: p.exp, days: +p.trainDays || 3,
+  list.push({name, whatsapp, goal: a.goal, level: p.exp, days: +p.trainDays || 3,
     constraint: p.medNotes || (p.flags.length ? p.flags.join('، ') : 'عميل جديد — أول أسبوع تقييم'),
     ai: clone(a.t.ai)});
   try{ localStorage.setItem('gymk_pending_assessments', JSON.stringify(list)); }catch(e){}
-  REAL.credDraft = Object.assign({}, REAL.credDraft, {name});
+  return {a, name, whatsapp};
+}
+function assessInvite(){
+  const saved = savePendingAssessment();
+  if(!saved) return;
+  REAL.traineeInviteDraft = {name: saved.name, whatsapp: saved.whatsapp};
+  REAL.traineeInviteError = '';
   go('dash');
   setTimeout(() => {
     jumpTo('dash-invite');
-    const el = document.getElementById('traineeInviteCoachName');
+    const el = document.getElementById('traineeInviteCoachWhats');
+    if(el && !saved.whatsapp) el.focus();
+  }, 90);
+  toast('اتحفظ تقييم ' + saved.name + ' واتنقل اسمه وواتسابه لكارت الدعوة — دوس «اعمل دعوة لمتدرب» وبعدها ابعتها واتساب. مفيش حاجة اتبعتت تلقائيًا');
+}
+function assessCreateAccount(){
+  const saved = savePendingAssessment();
+  if(!saved) return;
+  REAL.credDraft = Object.assign({}, REAL.credDraft, {name: saved.name, whatsapp: saved.whatsapp});
+  REAL.credError = '';
+  go('dash');
+  setTimeout(() => {
+    jumpTo('cred-create');
+    const el = document.getElementById('credUsername');
     if(el) el.focus();
   }, 90);
-  toast('اتحفظ تقييم ' + name + ' على جهازك — اعمل له دعوة متدرب وابعتها واتساب، أو حساب باسم مستخدم وكلمة سر مؤقتة، والتقييم هيتطبق على ملفه لما يسجل بنفس الاسم');
-};
+  toast('اتحفظ تقييم ' + saved.name + ' واتنقل اسمه وواتسابه لإنشاء الحساب — اعمل اسم مستخدم وكلمة سر مؤقتة وابعتها له بنفسك');
+}
+assessAdd = assessInvite;
 
 const _vAI = vAI, _vTrainee = vTrainee;
 vAI = function(){
-  if(!trainees.length)
-    return '<h1>مساعد المدرب الذكي</h1><section class="card waitCard" id="ai-data"><h2>لسه مفيش متدربين مرتبطين بيك</h2>' +
-      '<p class="sub">المساعد محتاج متدرب مرتبط بيك عشان يحسب سعراته ويقترح وجباته وتقسيمته. اعمل دعوة لمتدرب من الرئيسية وابعتها له واتساب، أو اعمل حسابه بنفسك باسم مستخدم وكلمة سر مؤقتة، وهيظهر هنا على طول. أو قيّم عميل جديد الأول.</p>' +
-      '<div class="row" style="justify-content:center;margin-top:14px"><button class="btn pri" ' + A('railGo','dash','dash-invite') + '>اعمل دعوة لمتدرب</button>' +
-      '<button class="btn" ' + A('go','assess') + '>قيّم عميل جديد الأول</button></div></section>';
-  if(!trainees.find(t => t.id === S.aiTrainee)) S.aiTrainee = trainees[0].id;
+  // Zero linked trainees is a working state, not a dead end: _vAI renders
+  // the full new-client assessment inside the assistant itself.
+  if(trainees.length && !trainees.find(t => t.id === S.aiTrainee)) S.aiTrainee = trainees[0].id;
   return _vAI();
 };
 vTrainee = function(){
@@ -2160,7 +2178,7 @@ function createTraineeHtml(){
   const busy = REAL.adminBusy === 'create';
   return traineeInviteHtml() + credSuccessHtml() +
     (REAL.credError ? '<div class="errBox">' + esc(REAL.credError) + '</div>' : '') +
-    '<h3 style="font-size:17px">الاختيار الثاني — اعمل حساب متدرب بنفسك</h3>' +
+    '<h3 id="cred-create" style="font-size:17px">الاختيار الثاني — اعمل حساب متدرب بنفسك</h3>' +
     '<p class="sub" style="margin-bottom:11px">انت اللي بتعمل حساب عميلك: اكتب اسمه ورقم واتسابه واسم مستخدم وكلمة سر مؤقتة، وابعتها له واتساب. هو يدخل من «دخول المتدرب» باسم المستخدم وكلمة السر المؤقتة، وأول مرة يغيّرها، وجهازه الجديد بيحتاج موافقتك قبل ما برنامجه يظهر.</p>' +
     '<div class="row">' +
     '<div class="field" style="flex:2;min-width:160px"><label class="f" for="credName">اسم المتدرب</label>' +
@@ -4025,6 +4043,8 @@ Object.assign(ACTIONS, {
     if(field === 'whatsapp') REAL.traineeInviteError = '';
   },
   realTraineeCreateInvite: () => createTraineeInvite(),
+  assessInvite: () => assessInvite(),
+  assessCreateAccount: () => assessCreateAccount(),
   realTraineeDismissInvite: () => { REAL.traineeInviteCode = null; render(); toast('اتخفى كود دعوة المتدرب من الشاشة ✓'); },
   realTraineeInviteWhatsApp: () => sendTraineeInviteWhatsApp(),
   realTraineeInviteCopy: (el, part) => {

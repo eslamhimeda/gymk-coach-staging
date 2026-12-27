@@ -612,7 +612,7 @@ body.sheet-open .installBanner{display:none!important}
 <body>
 <aside class="rail" id="sideRail" aria-label="أقسام التطبيق"></aside>
 <div id="sidePanelWrap"></div>
-<div class="versionBadge" id="appVersionBadge"><span>نسخة 27-12 دعوة المتدرب والمساعد</span><button type="button" id="appUpdateBtn">تحديث</button></div>
+<div class="versionBadge" id="appVersionBadge"><span>نسخة 27-12 المساعد من غير متدرب</span><button type="button" id="appUpdateBtn">تحديث</button></div>
 <div class="wrap">
  <div class="pickerError" id="pickerError" role="alert" hidden><b>قائمة التمارين ما فتحتش</b><p id="pickerErrorText">حصلت مشكلة أثناء فتح المكتبة. دوس إعادة المحاولة، ولو ظهرت الرسالة دي تاني ابعت سكرين شوت وهي باينة.</p><button type="button" class="btn pri sm" onclick="return window.gymkRetryPicker(event)">إعادة المحاولة</button></div>
  <div class="pickerError" id="actionError" role="alert" hidden><b id="actionErrorTitle">الزرار ما كملش</b><p id="actionErrorText">حصلت مشكلة أثناء تنفيذ الزرار. ابعت سكرين شوت وهي باينة مع علامة النسخة فوق.</p><button type="button" class="btn pri sm" onclick="document.getElementById('actionError').hidden=true">تمام، فهمت</button></div>
@@ -1041,12 +1041,12 @@ function railPanel(key){
   ch('أيام البرنامج','اختار اليوم اللي هتعدّله',A('railGo','builder','b-days')),
   ch('تمارين اليوم','مجموعات وعدات وراحة وبدائل',A('railGo','builder','b-items')),
   ch('الحفظ والبريف والإرسال','راجع البريف وابعت',A('railGo','builder','b-send'))]};
- if(key==='ai'){const has=trainees.length>0;return {icon:'ai',title:'المساعد الذكي',desc:has?'بيقترح وانت صاحب القرار':'لسه مفيش متدرب — اعمل دعوة الأول وبعدها المساعد يشتغل على حالته',choices:[
-  ch('افتح المساعد',has?'':'اعمل دعوة لمتدرب الأول',A('railGo','ai','ai-data'),1),
-  ch('السعرات والوجبات',has?'التحليل والأكل المقترح':'هتظهر بعد ما متدرب يرتبط بيك',A('railGo','ai',has?'ai-analysis':'ai-data')),
-  ch('اقتراحات التمرين',has?'كذا تقسيمة وانت تختار':'هتظهر بعد ما متدرب يرتبط بيك',A('railGo','ai',has?'ai-training':'ai-data')),
-  ch('اسأل المساعد',has?'أسئلة جاهزة أو سؤالك انت':'هتظهر بعد ما متدرب يرتبط بيك',A('railGo','ai',has?'ai-ask':'ai-data')),
-  ch('تشيك-إن أسبوعي',has?'نتيجة الأسبوع وتعديل الخطة':'هيظهر بعد ما متدرب يرتبط بيك',A('railGo','ai',has?'ai-check':'ai-data'))]};}
+ if(key==='ai'){const has=trainees.length>0;return {icon:'ai',title:'المساعد الذكي',desc:has?'بيقترح وانت صاحب القرار':'قيّم عميل جديد هنا حتى قبل ما يبقى عنده حساب',choices:[
+  ch('افتح المساعد',has?'':'تقييم عميل جديد من غير حساب',A('railGo','ai','ai-data'),1),
+  ch('السعرات والوجبات','التحليل والأكل المقترح',A('railGo','ai','ai-analysis')),
+  ch('اقتراحات التمرين','كذا تقسيمة أسبوعية وانت تختار',A('railGo','ai','ai-training')),
+  ch('اسأل المساعد','أسئلة جاهزة أو سؤالك انت',A('railGo','ai','ai-ask')),
+  ch('تشيك-إن أسبوعي','نتيجة الأسبوع وتعديل الخطة',A('railGo','ai','ai-check'))]};}
  if(key==='assign')return {icon:'assign',title:'الإرسال والدعوات',desc:'راجع بريف الجدول اللي عملته وابعه للعميل',choices:[
   ch('مين هيستلم؟','اختار عميل أو أكتر',A('railGo','assign','as-who'),1),
   ch('تفاصيل الإرسال','تاريخ البداية والمدة ورسالتك',A('railGo','assign','as-details')),
@@ -2317,7 +2317,7 @@ function splitOptionsHtml(tr,ctx){
    '<button class="btn sm" style="margin-top:7px" '+A('addSplitDay',ctx,o.name,di)+'>+ خد اليوم ده بس وحطه في برنامجك</button></div>').join('')+'</div>':'')+
   '<div class="row"><button class="btn '+(picked?'gold':'pri')+' sm" style="flex:1" '+A('chooseSplit',ctx,o.name)+'>'+(picked?'✓ دي اختيارك — دوس تاني لو غيّرت رأيك':'اختار التقسيمة دي')+'</button></div>'+
   '<button class="btn sm" '+A('openSplit',ctx,o.name)+'>افتحها في المنشئ وعدّل تمارينها</button>'+
-  splitSendButtonHtml(ctx,o.name)+'</article>'}).join('');
+  (ctx==='assess'?'<button class="btn gold sm" style="width:100%;min-height:46px" '+A('assessInvite')+'>اعمل دعوة للعميل ده</button><p class="small" style="margin:0">التقسيمة اقتراح بس؛ مفيش حاجة هتتبعت قبل ما العميل يعمل حسابه وانت تعتمد وتبعت بنفسك.</p>':splitSendButtonHtml(ctx,o.name))+'</article>'}).join('');
  const custom='<article class="card optCard customCard'+(pick==='custom'?' picked':'')+'">'+
   '<div class="row"><span class="tag c">حرية المدرب</span>'+(pick==='custom'?'<span class="tag g">✓ اختيارك</span>':'')+'</div>'+
   '<div><h3>ولا واحدة عجباك؟ اقترح انت يومك</h3><span class="en">Your own split, your own exercises</span></div>'+
@@ -2423,7 +2423,7 @@ function aiFlag(f){const t=trainees.find(x=>x.id===S.aiTrainee);if(!t)return;ens
  if(i>=0)t.ai.flags.splice(i,1);else t.ai.flags.push(f);render()}
 function vAI(){
  const t=trainees.find(x=>x.id===S.aiTrainee)||trainees[0];
- if(!t)return '<h1>مساعد المدرب الذكي</h1><section class="card waitCard" id="ai-data"><h2>لسه مفيش متدربين مرتبطين بيك</h2><p class="sub">اعمل دعوة لمتدرب من الرئيسية وابعتها واتساب، أو قيّم عميل جديد الأول، وبعدها المساعد هيقترح السعرات والوجبات والتقسيمة.</p></section>';
+ if(!t)return assessExperienceHtml(true);
  S.aiTrainee=t.id;const p=ensureAiProfile(t),c=aiCalc(t),m=aiMeals(t,c),tr=aiTraining(t);
  const ed=t.aiEdit||{cal:c.cal,protein:c.protein,carbs:c.carbs,fat:c.fat,meals:m.meals.join('\n')};
  const medical=p.flags.length>0;
@@ -2543,11 +2543,12 @@ function logWeight(tid){const t=trainees.find(x=>x.id===tid);const v=parseFloat(
  t.weightLog.unshift(v);t.ai.weight=v;t.logs.unshift({d:'النهارده',txt:'سجل وزنه '+v+' كجم'});
  render();toast('اتسجل الوزن '+v+' كجم ووصل للمدرب')}
 /* ===== تقييم عميل جديد: الوزن والطول أولًا، والمساعد يحدد الهدف ===== */
-S.assess={name:'',sex:'ذكر',age:28,height:175,weight:95,waist:'',bf:'',job:'مكتبي',steps:5000,exp:'مبتدئ',trainDays:3,equip:'جيم كامل',sleep:7,budget:'متوسطة',prefs:'',allergies:'',dislikes:'',flags:[],medNotes:''};
+S.assess={name:'',whatsapp:'',sex:'ذكر',age:28,height:175,weight:95,waist:'',bf:'',goal:'اقتراح المساعد',job:'مكتبي',steps:5000,exp:'مبتدئ',trainDays:3,equip:'جيم كامل',sleep:7,budget:'متوسطة',prefs:'',allergies:'',dislikes:'',flags:[],medNotes:''};
 S.assessGoal=null; /* null = امشِ على اقتراح المساعد */
 function asNum(key,label,min,max){return aiField(label,'<input class="inp" type="number" min="'+min+'" max="'+max+'" value="'+S.assess[key]+'" '+AIn('assessLive',key)+'>')}
 function asSel(key,label,opts){return aiField(label,'<select class="inp" '+ACh('assessSet',key)+'>'+opts.map(o=>'<option '+(S.assess[key]===o?'selected':'')+'>'+o+'</option>').join('')+'</select>')}
 function asTxt(key,label,ph){return aiField(label,'<input class="inp" placeholder="'+ph+'" value="'+esc(S.assess[key])+'" '+AIn('assessTxt',key)+'>',true)}
+function asTel(key,label,ph){return aiField(label,'<input class="inp" type="tel" inputmode="tel" placeholder="'+ph+'" value="'+esc(S.assess[key]||'')+'" '+AIn('assessTxt',key)+'>')}
 function assessCalc(){
  const p=S.assess,w=+p.weight,h=+p.height,age=+p.age;
  if(!(w>=35&&w<=300&&h>=120&&h<=230&&age>=12&&age<=90))return null;
@@ -2594,7 +2595,7 @@ function assessCalc(){
     'فائض سعرات بسيط مع تمرين متدرج هيبني عضل بأقل زيادة دهون ممكنة.',
     'الهدف: '+target+' كجم في حوالي '+weeks+' أسبوع، وبعدها مرحلة تنشيف قصيرة لو احتاج.'];}
  }
- const goal=S.assessGoal||rec;
+ const goal=S.assessGoal||(['خسارة دهون','بناء عضل','إعادة تكوين','أداء وقوة'].includes(p.goal)?p.goal:rec);
  if(goal!==rec){ /* المدرب غيّر الهدف: ظبط الوزن المستهدف والمدة على اختياره */
   if(goal==='خسارة دهون'){target=Math.min(target,Math.round(w*0.92));weeks=Math.max(6,Math.round((w-target)/0.6))}
   else if(goal==='بناء عضل'){target=Math.max(target,w+3);weeks=Math.max(8,Math.round((target-w)/0.3))}
@@ -2637,10 +2638,10 @@ function assessVerdict(){
  '<p class="sub" style="margin-top:10px">'+c.why+'</p>'+
  (c.warn?'<div class="noteBox" style="margin-top:10px">'+c.warn+'</div>':'')+(c.floorWarn?'<div class="noteBox" style="margin-top:10px">'+c.floorWarn+'</div>':'')+
  warns.map(x=>'<div class="noteBox" style="margin-top:10px">'+x+'</div>').join('')+
- '<h3 style="margin-top:16px">اقتراحات تقسيمة التمرين — اختار انت</h3>'+
+ '<h3 id="ai-training" style="margin-top:16px">اقتراحات تقسيمة التمرين الأسبوعية — اختار انت</h3>'+
  '<p class="sub">المساعد بيقترح كذا اختيار وبيعلّم على الأقرب لحالته بـ ★، بس القرار ليك: اختار Upper/Lower أو Full Body أو غيرهم، خد يوم من اختيار ويوم من التاني، أو اقترح انت يومك وضيف التمارين اللي تعجبك.</p>'+
  splitOptionsHtml(a.tr,'assess')+
- '<h3 style="margin-top:16px">أكل يومه هيبقى شكله إيه؟</h3>'+
+ '<h3 id="ai-meals" style="margin-top:16px">أكل يومه هيبقى شكله إيه؟</h3>'+
  a.m.meals.map(x=>'<p class="sub" style="padding:5px 0;border-bottom:1px dashed rgba(196,181,253,.15)">'+x+'</p>').join('')+
  '<h3 style="margin-top:16px">خطة أول أسبوع</h3>'+
  firstWeek.map((x,i)=>'<div class="stepLi"><span class="stepNo">'+(i+1)+'</span><span>'+x+'</span></div>').join('')+
@@ -2651,20 +2652,55 @@ function assessVerdict(){
  (a.goal!==a.rec?'<p class="small" style="margin-top:8px">انت اخترت «'+a.goal+'» بدل اقتراح المساعد «'+a.rec+'» — الأرقام اللي فوق محسوبة على اختيارك.</p>':'')+
  '</section>';
 }
-function vAssess(){
+function assessAsk(q){
+ q=(q||'').trim();if(!q){toast('اكتب سؤالك الأول');return}
+ const a=assessCalc();if(!a){toast('دخّل وزن وطول وعمر منطقيين الأول');return}
+ const name=(S.assess.name||'').trim()||'العميل ده',c=a.c;
+ if(/ركبة|وجع|إصابة/.test(q))S.aiChat='<b>بدائل صديقة للركبة لـ '+esc(name)+':</b> شيل السكوات العميق واللانجز الطويل، وحط ليج برس برجلين عاليين على المنصة، هيب ثرست، روماني بالدمبل، وسمانة. خلي مدى الحركة في حدود الراحة، ولو الألم فوق 3/10 أو بيزيد وقّف وحوّله لطبيب/علاج طبيعي.';
+ else if(/رخيص|بروتين|ميزانية/.test(q))S.aiChat='<b>أكل عالي البروتين ورخيص:</b> بيض، فول، عدس، جبنة قريش، فراخ كاملة، كبدة فراخ لو بيحبها، وزبادي بلدي. هدفه الحالي '+c.protein+'جم بروتين على '+c.cal+' سعرة يتحقق من غير مكملات.';
+ else if(/خس|دهون|عضل/.test(q))S.aiChat='<b>خطة '+esc(name)+' لهدف «'+a.goal+'»:</b> سعرات البداية '+c.cal+' بدل احتياجه '+c.tdee+'، بروتين '+c.protein+'جم، تمرين مقاومة '+S.assess.trainDays+' أيام، خطوات '+c.stepTarget.toLocaleString('en')+'، ونوم 7+ ساعات. المعدل الواقعي: '+c.expected+'.';
+ else S.aiChat='بناءً على تقييم '+esc(name)+' ('+a.goal+'، '+a.w+'كجم، BMI '+a.bmi.toFixed(1)+'): سعرات البداية '+c.cal+'، بروتين '+c.protein+'جم، كارب '+c.carbs+'جم، دهون '+c.fat+'جم، وخطوات '+c.stepTarget.toLocaleString('en')+'. جرّب تسألني عن خسارة الدهون، أكل رخيص عالي البروتين، أو بدائل لتمرين بيوجعه.';
+ render();setTimeout(()=>jumpTo('ai-ask'),40);
+}
+function assessCheckIn(){
+ const a=assessCalc();if(!a){toast('دخّل وزن وطول وعمر منطقيين الأول');return}
+ S.checkIn=Object.assign({trend:-0.3,adh:85,hunger:'متوسط',energy:'كويسة',sleep:'كويس',perf:'بيتحسن'},S.checkIn||{});
+ const k=S.checkIn;let rec;
+ if(k.adh<70)rec='<b>متغيرش السعرات دلوقتي.</b> الالتزام '+k.adh+'٪ بس، فالمشكلة في التنفيذ مش الخطة. بسّط الوجبات واتفق معاه على خطوات ثابتة أسبوع كامل قبل أي تعديل.';
+ else if(k.energy==='واقعة'||k.sleep==='وحش'||k.perf==='بيقل')rec='<b>أسبوع ديلود + تثبيت سعرات.</b> الطاقة/النوم/الأداء بيقولوا إجهاد متراكم. قلّل حجم التمرين للنص أسبوع وثبّت الأكل وركّز على النوم.';
+ else if(a.goal==='خسارة دهون'&&k.trend>-0.2&&k.hunger!=='عالي')rec='<b>قلّل 150 سعرة</b> من الكارب غالبًا أو زوّد 2000 خطوة يوميًا. النزول أبطأ من المتوقع مع التزام كويس، فتعديل صغير كفاية.';
+ else if(a.goal==='خسارة دهون'&&k.trend<-1)rec='<b>زوّد 150–200 سعرة.</b> النزول أسرع من الآمن وده بيهدد العضل والطاقة.';
+ else if(a.goal==='بناء عضل'&&k.trend<0.1)rec='<b>زوّد 150 سعرة</b> من كارب سهل حوالين التمرين. الوزن مش بيتحرك مع التزام كويس، فالفائض الحالي مش كفاية.';
+ else if(a.goal==='بناء عضل'&&k.trend>0.5)rec='<b>قلّل 100–150 سعرة.</b> الزيادة أسرع من بناء العضل الواقعي، والفائض الزيادة هيروح دهون.';
+ else rec='<b>كمّل زي ما انت.</b> الاتجاه ('+k.trend+' كجم/أسبوع) والالتزام ('+k.adh+'٪) في النطاق الصح لهدف «'+a.goal+'».';
+ S.aiCheck=rec+'<br><span class="small">ده اقتراح للمدرب يراجعه ويعتمده، مش تعديل تلقائي على خطة العميل.</span>';
+ render();setTimeout(()=>jumpTo('ai-check'),40);
+}
+function assessExperienceHtml(inAssistant){
  const p=S.assess;
- return '<h1>تقييم عميل جديد <span class="tag y">أول خطوة</span></h1>'+
- '<p class="sub" style="margin-bottom:6px">أول حاجة تعملها مع أي عميل جديد: خد وزنه وطوله وعمره، والمساعد الذكي هيحسب ويقولك الراجل ده المفروض يعمل إيه بالظبط — يخس، يبني، ولا يعيد تكوين جسمه — مع سعراته وخطته. انت تراجع وتعتمد، ومفيش حاجة بتتبعت له تلقائيًا.</p>'+
- jumpBar([['as-basic','بيانات العميل'],['as-life','نمط حياته'],['as-verdict','حكم المساعد'],['as-approve','الاعتماد والإضافة']])+
- secHead(1,'بيانات العميل الأساسية','الوزن والطول والعمر دول الأساس — الباقي اختياري وبيزوّد دقة الحكم.','as-basic')+
+ const intro=inAssistant
+  ?'<h1>مساعد المدرب الذكي <span class="tag y">تجريبي</span></h1>'+
+   '<section class="card hero" id="ai-data" style="margin-bottom:12px"><h2>لسه مفيش متدربين مرتبطين بيك — والمساعد شغال برضه</h2>'+
+   '<p class="sub">قيّم عميل جديد هنا على طول من غير ما يحتاج حساب الأول. اكتب بياناته والمساعد هيحسب BMI والسعرات والماكروز ويقترح وجبات وتقسيمة أسبوعية. بعدها انت تختار: تعمل له دعوة، أو حسابه بنفسك، أو تفتح التقسيمة في المنشئ وتعدلها. مفيش إرسال تلقائي.</p>'+
+   '<div class="row" style="margin-top:14px"><button class="btn pri" '+A('railGo','dash','dash-invite')+'>اعمل دعوة لمتدرب</button>'+
+   '<button class="btn gold" '+A('jump','ai-new-client')+'>قيّم عميل جديد الأول</button></div></section>'
+  :'<h1>تقييم عميل جديد <span class="tag y">أول خطوة</span></h1>'+
+   '<p class="sub" style="margin-bottom:6px">أول حاجة تعملها مع أي عميل جديد: خد وزنه وطوله وعمره، والمساعد الذكي هيحسب ويقولك الراجل ده المفروض يعمل إيه بالظبط — يخس، يبني، ولا يعيد تكوين جسمه — مع سعراته وخطته. انت تراجع وتعتمد، ومفيش حاجة بتتبعت له تلقائيًا.</p>';
+ return intro+
+ jumpBar(inAssistant
+  ?[['ai-new-client','بيانات العميل'],['ai-analysis','السعرات والوجبات'],['ai-training','اقتراحات التمرين'],['ai-ask','اسأل المساعد'],['ai-check','تشيك-إن أسبوعي'],['ai-next','الخطوة الجاية']]
+  :[['as-basic','بيانات العميل'],['as-life','نمط حياته'],['as-verdict','حكم المساعد'],['as-approve','الاعتماد والإضافة']])+
+ secHead(1,'بيانات العميل الأساسية','الاسم والواتساب والوزن والطول والعمر والهدف — الباقي اختياري وبيزوّد دقة الحكم.',inAssistant?'ai-new-client':'as-basic')+
  '<section class="card"><div class="formGrid">'+
- asTxt('name','اسم العميل','مثال: محمد علي')+asSel('sex','الجنس',['ذكر','أنثى'])+
- asNum('age','العمر (سنة)',12,90)+asNum('height','الطول (سم)',120,230)+asNum('weight','الوزن (كجم)',35,300)+
+ asTxt('name','اسم العميل','مثال: محمد علي')+asTel('whatsapp','رقم واتساب العميل','0100…')+
+ asSel('sex','الجنس',['ذكر','أنثى'])+asNum('age','العمر (سنة)',12,90)+
+ asNum('height','الطول (سم)',120,230)+asNum('weight','الوزن (كجم)',35,300)+
+ asSel('goal','هدف العميل',['اقتراح المساعد','خسارة دهون','بناء عضل','إعادة تكوين','أداء وقوة'])+
  asNum('waist','محيط الوسط (سم) — اختياري',40,200)+asNum('bf','نسبة الدهون ٪ — اختياري لو مقاسة',3,60)+
- '</div><p class="small" style="margin-top:10px">غيّر أي رقم وحكم المساعد تحت هيتحدث في نفس اللحظة. لو نسبة الدهون مش مقاسة سيبها فاضية والمساعد هيقدّرها من الوزن والطول والعمر.</p></section>'+
- secHead(2,'نمط حياته وخبرته','عشان السعرات والتقسيمة يطلعوا على مقاس يومه الحقيقي.','as-life')+
+ '</div><p class="small" style="margin-top:10px">غيّر أي رقم وحكم المساعد تحت هيتحدث في نفس اللحظة. لو نسبة الدهون مش مقاسة سيبها فاضية والمساعد هيقدّرها من الوزن والطول والعمر. رقم الواتساب بيتنقل لكارت الدعوة أو إنشاء الحساب بعد التقييم.</p></section>'+
+ secHead(2,'نمط حياته وخبرته','النشاط وأيام التمرين والخبرة والإصابات وتفضيلات الأكل، عشان السعرات والتقسيمة يطلعوا على مقاس يومه الحقيقي.',inAssistant?'ai-life':'as-life')+
  '<section class="card"><div class="formGrid">'+
- asSel('job','طبيعة اليوم',['مكتبي','حركة متوسطة','شغل بدني'])+asNum('steps','خطوات يومية تقريبًا',0,30000)+
+ asSel('job','النشاط / طبيعة اليوم',['مكتبي','حركة متوسطة','شغل بدني'])+asNum('steps','خطوات يومية تقريبًا',0,30000)+
  asSel('exp','خبرة التمرين',['مبتدئ','متوسط','متقدم'])+asNum('trainDays','أيام يقدر يتمرنها/أسبوع',1,7)+
  asSel('equip','الأدوات المتاحة',['جيم كامل','دمبل في البيت','وزن الجسم'])+asNum('sleep','نوم (ساعات)',3,12)+
  asSel('budget','ميزانية الأكل',['منخفضة','متوسطة','عالية'])+asTxt('prefs','تفضيلات الأكل','مثال: أكل بيتي')+
@@ -2672,14 +2708,33 @@ function vAssess(){
  asTxt('medNotes','إصابات أو ملحوظات طبية','مثال: ركبة حساسة')+'</div>'+
  '<label class="f" style="margin-top:12px">علامات طبية (لو موجودة)</label><div class="row">'+
  MED_FLAGS.map(f=>'<button class="chip '+(p.flags.includes(f)?'on':'')+'" '+A('assessFlag',f)+'>'+f+'</button>').join('')+'</div></section>'+
- secHead(3,'حكم المساعد الذكي','الهدف الصح والسعرات والتقسيمة وأول أسبوع — كلها محسوبة من أرقامه.','as-verdict')+
+ secHead(3,inAssistant?'التحليل والسعرات والوجبات والتقسيمة':'حكم المساعد الذكي','BMI والهدف الصح والسعرات والماكروز والوجبات واقتراحات التقسيمة الأسبوعية وأول أسبوع — كلها محسوبة من أرقامه.',inAssistant?'ai-analysis':'as-verdict')+
  '<div id="assessVerdict">'+assessVerdict()+'</div>'+
- secHead(4,'الاعتماد والإضافة','اخترت الهدف والتقسيمة اللي تعجبك؟ ضيفه كمتدرب عندك وابدأ خطته على طول — ولسه تقدر تعدّل كل تمرين بعدها.','as-approve')+
+ (inAssistant
+  ?secHead(4,'اسأل المساعد','أسئلة جاهزة أو اكتب سؤالك عن العميل اللي بتقيّمه.','ai-ask')+
+   '<section class="card"><h2>اسأل المساعد</h2><div class="row">'+
+   ['عايز أخسسه من غير ما يخسر عضل','زود له أكل رخيص عالي البروتين','ركبته بتوجعه بدّل تمارين الرجل'].map(q=>
+   '<button class="chip" '+A('assessAiAsk',q)+'>'+q+'</button>').join('')+'</div>'+
+   '<div class="row" style="margin-top:10px"><input class="inp" id="aiQ" placeholder="اكتب سؤالك للمساعد…" style="flex:1;min-width:180px">'+
+   '<button class="btn pri" '+A('assessAiAskInput')+'>اسأل</button></div>'+
+   (S.aiChat?'<div class="okBox" style="margin-top:12px">'+S.aiChat+'</div>':'')+'</section>'+
+   secHead(5,'تشيك-إن أسبوعي','دخّل نتيجة الأسبوع والمساعد يقترح التعديل على خطة العميل.','ai-check')+
+   '<section class="card"><h2>تشيك-إن أسبوعي وتعديل الخطة</h2><div class="formGrid">'+
+   aiField('تغير الوزن (كجم/أسبوع)','<input class="inp" type="number" step="0.1" value="'+S.checkIn.trend+'" '+ACh('checkInNum','trend')+'>')+
+   aiField('الالتزام ٪','<input class="inp" type="number" min="0" max="100" value="'+S.checkIn.adh+'" '+ACh('checkInNum','adh')+'>')+
+   ['hunger:الجوع:قليل|متوسط|عالي','energy:الطاقة:كويسة|متوسطة|واقعة','sleep:النوم:كويس|متقطع|وحش','perf:الأداء:بيتحسن|ثابت|بيقل'].map(x=>{
+    const[k,l,opts]=x.split(':');return aiField(l,'<select class="inp" '+ACh('checkIn',k)+'>'+opts.split('|').map(o=>'<option '+(S.checkIn[k]===o?'selected':'')+'>'+o+'</option>').join('')+'</select>')}).join('')+
+   '</div><button class="btn pri" style="margin-top:12px" '+A('assessAiCheckIn')+'>اقترح تعديل الأسبوع الجاي</button>'+
+   (S.aiCheck?'<div class="okBox" style="margin-top:12px">'+S.aiCheck+'</div>':'')+'</section>'
+  :'')+
+ secHead(inAssistant?6:4,'الخطوة الجاية — انت القرار','التقييم جاهز. اختار تعمل دعوة للعميل، أو حسابه بنفسك، أو تفتح التقسيمة في المنشئ وتعدلها. مفيش حاجة هتتبعت تلقائيًا.',inAssistant?'ai-next':'as-approve')+
  '<section class="card"><div class="row">'+
- '<button class="btn pri" '+A('assessAdd')+'>ضيفه كمتدرب وافتح خطته في المساعد</button>'+
- '<button class="btn gold" '+A('assessBuilder')+'>افتح التقسيمة اللي اخترتها في المنشئ</button></div>'+
- '<p class="sub" style="margin-top:10px">التقييم بيتحفظ على جهازك، وبعدها اعمل للعميل حساب متدرب باسم مستخدم وكلمة سر مؤقتة من الرئيسية، وبرنامجه وخطة أكله هيوصلوه على حسابه بعد ما تعتمد وتبعت بنفسك.</p></section>';
+ '<button class="btn pri" '+A('assessInvite')+'>اعمل دعوة للعميل ده</button>'+
+ '<button class="btn" '+A('assessCreateAccount')+'>اعمل حسابه بنفسك</button>'+
+ '<button class="btn gold" '+A('assessBuilder')+'>افتح التقسيمة في المنشئ وعدلها</button></div>'+
+ '<p class="sub" style="margin-top:10px">الاسم ورقم الواتساب هيتنقلوا لكارت الدعوة أو إنشاء الحساب، والتقييم بيتحفظ على جهازك ويتطبق على ملفه لما يسجل بنفس الاسم. برنامجه وخطة أكله مش هيوصلوه غير بعد ما يعمل حسابه وانت تعتمد وتبعت بنفسك.</p></section>';
 }
+function vAssess(){return assessExperienceHtml(false)}
 function assessRefresh(){const el=document.getElementById('assessVerdict');if(el)el.innerHTML=assessVerdict()}
 function assessLive(key,val){S.assess[key]=val===''?'':+val;assessRefresh()}
 function assessSet(key,val){S.assess[key]=val;render()}
@@ -2848,6 +2903,11 @@ const ACTIONS={
  assessFlag:(el,f)=>assessFlag(f),
  assessGoalPick:(el,g)=>assessGoalPick(g),
  assessAdd:()=>assessAdd(),
+ assessInvite:()=>assessAdd(),
+ assessCreateAccount:()=>assessAdd(),
+ assessAiAsk:(el,q)=>assessAsk(q),
+ assessAiAskInput:()=>assessAsk(document.getElementById('aiQ').value),
+ assessAiCheckIn:()=>assessCheckIn(),
  assessBuilder:()=>assessBuilder(),
  openCustomExercise:()=>toast('سجل دخول كمدرب الأول عشان تعمل تمرين خاص'),
  deleteCustomExercise:()=>toast('سجل دخول كمدرب الأول')
@@ -2983,7 +3043,7 @@ render();
   function reloadForUpdate(){
     try {
       var url = new URL(window.location.href);
-      url.searchParams.set('v','20261227-trainee-invite-ai1');
+      url.searchParams.set('v','20261227-ai-no-trainee1');
       window.location.replace(url.toString());
     } catch(e){ window.location.reload(); }
   }
@@ -3002,7 +3062,7 @@ render();
   }
   if('serviceWorker' in navigator && /^https?:$/.test(window.location.protocol)){
     var hadController = !!navigator.serviceWorker.controller;
-    var updateReloadKey = 'gymk_coach_sw_reload_20261227_picker_master3';
+    var updateReloadKey = 'gymk_coach_sw_reload_20261227_ai_no_trainee1';
     function reloadOnceForNewWorker(){
       if(!hadController) return;
       try {
@@ -3015,7 +3075,7 @@ render();
     navigator.serviceWorker.addEventListener('message', function(event){
       if(event.data && event.data.type === 'GYMK_SW_UPDATED') reloadOnceForNewWorker();
     });
-    navigator.serviceWorker.register('sw.js?v=20261227-trainee-invite-ai1', { scope: './', updateViaCache: 'none' }).then(function(registration){
+    navigator.serviceWorker.register('sw.js?v=20261227-ai-no-trainee1', { scope: './', updateViaCache: 'none' }).then(function(registration){
       swRegistration = registration;
       function activateWaiting(){
         if(registration.waiting){
@@ -3046,8 +3106,8 @@ render();
   }
 })();
 </script>
-<script src="config.js?v=20261227-trainee-invite-ai1"></script>
+<script src="config.js?v=20261227-ai-no-trainee1"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="real.js?v=20261227-trainee-invite-ai1"></script>
+<script src="real.js?v=20261227-ai-no-trainee1"></script>
 </body>
 </html>
