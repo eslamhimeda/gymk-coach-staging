@@ -130,7 +130,14 @@ label.f{display:block;font-size:12px;font-weight:800;color:var(--mut);margin-bot
 .rail.open .railToggle .chev{transform:rotate(180deg)}
 @media(max-height:600px){.railBtn{min-height:46px}.railBrand{padding-bottom:8px;min-height:50px}}
 /* شريط الاختيارات اللي بيفتح جنب الريل */
-.sideScrim{position:fixed;inset:0;z-index:53;background:rgba(4,6,20,.48);animation:fade .2s ease}
+.sideScrim{position:fixed;inset:0;z-index:53;background:rgba(4,6,20,.48);animation:fade .2s ease;pointer-events:none}
+.versionBadge{position:fixed;top:calc(8px + env(safe-area-inset-top,0px));left:8px;z-index:120;display:flex;align-items:center;gap:7px;padding:6px 8px 6px 10px;border-radius:999px;background:rgba(13,17,48,.92);border:1px solid rgba(196,181,253,.55);color:#ddd6fe;font-size:11px;font-weight:800;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+.versionBadge button{min-height:30px;padding:4px 10px;border:0;border-radius:999px;background:linear-gradient(135deg,var(--vio),var(--vio2));color:#fff;font:inherit;cursor:pointer}
+.versionBadge.updateReady{border-color:#fbbf24;color:#fde68a}
+.pickerError{margin:0 0 14px;padding:14px;border-radius:18px;background:rgba(127,29,29,.88);border:1px solid rgba(252,165,165,.75);color:#fff;box-shadow:0 14px 34px rgba(0,0,0,.35)}
+.pickerError[hidden]{display:none!important}
+.pickerError b{display:block;margin-bottom:5px;font-size:15px}
+.pickerError p{margin:0 0 10px;line-height:1.7;color:#fee2e2}
 .sidePanel{position:fixed;top:12px;bottom:calc(12px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
  right:calc(var(--railCur) + 10px);z-index:54;width:min(304px,calc(100vw - var(--railCur) - 22px));
  display:flex;flex-direction:column;overflow-y:auto;padding:16px 12px;border-radius:24px;
@@ -605,7 +612,9 @@ body.sheet-open .installBanner{display:none!important}
 <body>
 <aside class="rail" id="sideRail" aria-label="أقسام التطبيق"></aside>
 <div id="sidePanelWrap"></div>
+<div class="versionBadge" id="appVersionBadge"><span>نسخة 27-12 إصلاح المكتبة ٢</span><button type="button" id="appUpdateBtn">تحديث</button></div>
 <div class="wrap">
+ <div class="pickerError" id="pickerError" role="alert" hidden><b>قائمة التمارين ما فتحتش</b><p id="pickerErrorText">حصلت مشكلة أثناء فتح المكتبة. دوس إعادة المحاولة، ولو ظهرت الرسالة دي تاني ابعت سكرين شوت وهي باينة.</p><button type="button" class="btn pri sm" onclick="return window.gymkRetryPicker(event)">إعادة المحاولة</button></div>
  <main id="app"><p class="sub" style="text-align:center;padding:44px 0">جاري تحميل لوحة المدرب…</p></main>
 </div>
 <div class="overlay" id="overlay"><div class="sheet" id="sheet"></div></div>
@@ -1603,7 +1612,7 @@ function vBuilder(){
  '<button class="btn sm danger" style="margin-top:18px" '+A('deleteDay')+'>احذف اليوم</button></div>'+
  '<div class="grid" style="margin-top:14px">'+(day.items.length?day.items.map((it,i)=>bItem(it,i)).join(''):
   '<p class="sub" style="text-align:center;padding:14px">اليوم ده بتاعك انت — فاضي لسه. ضيف التمارين اللي تعجبك من المكتبة، بأي ترتيب وأي عضلة.</p>')+'</div>'+
- '<div class="row" style="margin-top:14px"><button class="btn pri" style="flex:1;min-width:200px" '+A('openPicker')+'>+ ضيف تمرين انت عايزه من المكتبة</button>'+
+ '<div class="row" style="margin-top:14px"><button class="btn pri" style="flex:1;min-width:200px" '+pickerBtnAttrs()+'>+ ضيف تمرين انت عايزه من المكتبة</button>'+
   '<button class="btn" '+A('openCustomExercise','','builder')+'>+ اعمل تمرين من الصفر</button><button class="btn" '+A('addMyDay')+'>+ يوم تاني من عندك</button></div>'+
  '<p class="small" style="margin-top:9px">مش عاجبك تمرين من الاقتراح؟ دوس «بدّل» جنبه وحط مكانه أي تمرين تاني، أو شيله خالص وضيف غيره. مفيش تمرين إجباري.</p></section>'+
  secHead(5,'الحفظ والبريف والإرسال',total?'خلصت؟ شوف البريف السريع اللي هيوصل للعميل، وبعدين ابعته.':'البريف والإرسال بيفتحوا بعد ما تضيف تمارينك — مفيش جدول جاهز بيتبعت من نفسه.','b-send')+
@@ -1611,7 +1620,7 @@ function vBuilder(){
  '<button class="btn" '+A('openBrief','builder')+'>بريف سريع عن الجدول اللي عملته</button>'+
  '<span class="spacer"></span><button class="btn gold" style="padding:13px 24px" '+A('builderToAssign')+'>راجع وابعت'+(bc?' لـ '+esc(bc.name.split(' ')[0]):'')+' ←</button></div>'
  :'<section class="card"><p class="sub" style="margin:0 0 12px">لسه ما عملتش جدول'+(bc?' لـ '+esc(bc.name.split(' ')[0]):'')+' — ضيف تمرين واحد على الأقل من المكتبة، أو اختار تقسيمة من فوق وعدّلها، وبعدها هيظهر البريف بتاع جدولك انت.</p>'+
- '<button class="btn pri" '+A('openPicker')+'>+ ضيف أول تمرين من اختيارك</button></section>');
+ '<button class="btn pri" '+pickerBtnAttrs()+'>+ ضيف أول تمرين من اختيارك</button></section>');
 }
 function bItem(it,i){
  const e=exById(it.exId),day=S.builder.days[S.bDay];
@@ -1621,7 +1630,7 @@ function bItem(it,i){
  '<button class="iconBtn" '+A('moveItem',i,-1)+' aria-label="نقل لأعلى" '+(i===0?'disabled style="opacity:.35"':'')+'>↑</button>'+
  '<button class="iconBtn" '+A('moveItem',i,1)+' aria-label="نقل لأسفل" '+(i===day.items.length-1?'disabled style="opacity:.35"':'')+'>↓</button>'+
  '<button class="iconBtn" '+A('openExercise',e.id)+' aria-label="شرح التمرين">؟</button>'+
- '<button class="btn sm" '+A('openPicker',i)+' aria-label="تبديل التمرين بتمرين تاني من اختيارك">⇄ بدّل</button>'+
+ '<button class="btn sm" '+pickerBtnAttrs(i)+' aria-label="تبديل التمرين بتمرين تاني من اختيارك">⇄ بدّل</button>'+
  '<button class="iconBtn" '+A('removeItem',i)+' aria-label="حذف" style="color:var(--red)">✕</button></div>'+
  '<div class="miniGrid" style="margin-top:11px">'+
  '<div><label class="f">المجموعات</label><div class="stepper"><button '+A('chgSets',i,-1)+' aria-label="تقليل المجموعات">−</button><span class="val">'+it.sets+'</span><button '+A('chgSets',i,1)+' aria-label="زيادة المجموعات">+</button></div></div>'+
@@ -1668,7 +1677,34 @@ function pickerExercise(e){
  return out.id?out:null;
 }
 function pickerExercises(){return allExercises().map(pickerExercise).filter(Boolean).sort((a,b)=>(b.custom?1:0)-(a.custom?1:0))}
+let pickerOpenStamp=0,pickerLastReplace=null;
+function pickerBtnAttrs(replaceIdx){
+ const arg=typeof replaceIdx==='number'?replaceIdx:'';
+ return A('openPicker',replaceIdx)+' onclick="return window.gymkOpenPickerDirect(event,'+arg+')"';
+}
+function hidePickerError(){const box=document.getElementById('pickerError');if(box)box.hidden=true}
+function showPickerError(err){
+ const box=document.getElementById('pickerError'),txt=document.getElementById('pickerErrorText');
+ if(txt)txt.textContent='حصلت مشكلة أثناء فتح المكتبة'+(err&&err.message?' ('+String(err.message).slice(0,90)+')':'')+'. دوس إعادة المحاولة، ولو ظهرت الرسالة دي تاني ابعت سكرين شوت وهي باينة مع علامة النسخة فوق.';
+ if(box){box.hidden=false;try{box.scrollIntoView({behavior:'smooth',block:'start'})}catch(e){box.scrollIntoView()}}
+}
+window.gymkOpenPickerDirect=function(ev,replaceIdx){
+ if(ev){ev.preventDefault();ev.stopPropagation()}
+ openPicker(typeof replaceIdx==='number'?replaceIdx:undefined);
+ return false;
+};
+window.gymkRetryPicker=function(ev){
+ if(ev){ev.preventDefault();ev.stopPropagation()}
+ pickerOpenStamp=0;
+ openPicker(typeof pickerLastReplace==='number'?pickerLastReplace:undefined);
+ return false;
+};
 function openPicker(replaceIdx){
+ const now=Date.now();
+ if(now-pickerOpenStamp<700&&document.getElementById('overlay').classList.contains('open'))return;
+ pickerOpenStamp=now;
+ pickerLastReplace=typeof replaceIdx==='number'?replaceIdx:null;
+ hidePickerError();
  try{
   const day=S.builder&&Array.isArray(S.builder.days)?S.builder.days[S.bDay]:null;
   if(!day||!Array.isArray(day.items))throw new Error('builder day is not ready');
@@ -1687,8 +1723,10 @@ function openPicker(replaceIdx){
   if(!$('#overlay').classList.contains('open'))throw new Error('picker overlay did not open');
  }catch(err){
   console.error('GYMK Coach exercise picker failed',err);
+  pickerOpenStamp=0;
   closeSheet();
-  toast('قائمة التمارين ما فتحتش — حدّث الصفحة مرة واحدة وجرب تاني، ولو وقفت ابعت سكرين شوت');
+  showPickerError(err);
+  toast('قائمة التمارين ما فتحتش — شوف رسالة إعادة المحاولة فوق');
  }
 }
 function pickSubsHtml(){
@@ -2795,12 +2833,16 @@ function dispatch(ev){
  let args=[];
  try{args=JSON.parse(el.dataset.args||'[]')}catch(e){args=[]}
  try{const out=fn.apply(null,[el].concat(args));
-  if(out&&typeof out.catch==='function')out.catch(function(err){console.error('GYMK Coach action failed',el.dataset.act,err);toast('الزرار ده ما كملش — حدّث الصفحة مرة واحدة وجرب تاني')});
- }catch(err){console.error('GYMK Coach action failed',el.dataset.act,err);toast('الزرار ده ما كملش — حدّث الصفحة مرة واحدة وجرب تاني')}
+  if(out&&typeof out.catch==='function')out.catch(function(err){console.error('GYMK Coach action failed',el.dataset.act,err);if(el.dataset.act==='openPicker')showPickerError(err);toast('الزرار ده ما كملش — حدّث الصفحة مرة واحدة وجرب تاني')});
+ }catch(err){console.error('GYMK Coach action failed',el.dataset.act,err);if(el.dataset.act==='openPicker')showPickerError(err);toast('الزرار ده ما كملش — حدّث الصفحة مرة واحدة وجرب تاني')}
 }
 document.addEventListener('click',function(ev){
- if(window.innerWidth<900&&S.account&&S.railOpen&&ev.target&&ev.target.closest&&ev.target.closest('.wrap')){
-  S.railOpen=false;renderRail();
+ if(window.innerWidth<900&&S.account&&(S.railOpen||S.railSection)&&ev.target&&ev.target.closest&&ev.target.closest('.wrap')){
+  S.railOpen=false;S.railSection=null;
+  const rail=document.getElementById('sideRail');if(rail)rail.classList.remove('open');
+  document.body.classList.remove('rail-open');
+  const panel=document.getElementById('sidePanelWrap');if(panel)panel.innerHTML='';
+  /* لا renderRail هنا: إعادة بناء DOM في capture ممكن تفصل الزرار قبل وصول الدوسة له. */
  }
 },true);
 document.addEventListener('click',dispatch);
@@ -2892,43 +2934,77 @@ render();
   // remembered locally so it does not nag on every visit.
   window.setTimeout(showBanner, 1800);
 
+  var updateBtn = document.getElementById('appUpdateBtn');
+  var versionBadge = document.getElementById('appVersionBadge');
+  var swRegistration = null;
+  function reloadForUpdate(){
+    try {
+      var url = new URL(window.location.href);
+      url.searchParams.set('v','20261227-picker-direct2');
+      window.location.replace(url.toString());
+    } catch(e){ window.location.reload(); }
+  }
+  if(updateBtn){
+    updateBtn.addEventListener('click', function(){
+      updateBtn.textContent = 'بيحدّث…';
+      var done = function(){ setTimeout(reloadForUpdate, 350); };
+      if(swRegistration){
+        if(swRegistration.waiting) swRegistration.waiting.postMessage({type:'SKIP_WAITING'});
+        swRegistration.update().then(function(){
+          if(swRegistration.waiting) swRegistration.waiting.postMessage({type:'SKIP_WAITING'});
+          done();
+        }).catch(done);
+      } else done();
+    });
+  }
   if('serviceWorker' in navigator && /^https?:$/.test(window.location.protocol)){
     var hadController = !!navigator.serviceWorker.controller;
-    var updateReloadKey = 'gymk_coach_sw_reload_20261227_picker_touch1';
-    navigator.serviceWorker.addEventListener('controllerchange', function(){
+    var updateReloadKey = 'gymk_coach_sw_reload_20261227_picker_direct2';
+    function reloadOnceForNewWorker(){
       if(!hadController) return;
       try {
         if(sessionStorage.getItem(updateReloadKey) === '1') return;
         sessionStorage.setItem(updateReloadKey, '1');
       } catch(e){}
-      window.location.reload();
+      reloadForUpdate();
+    }
+    navigator.serviceWorker.addEventListener('controllerchange', reloadOnceForNewWorker);
+    navigator.serviceWorker.addEventListener('message', function(event){
+      if(event.data && event.data.type === 'GYMK_SW_UPDATED') reloadOnceForNewWorker();
     });
-    window.addEventListener('load', function(){
-      navigator.serviceWorker.register('sw.js', { scope: './', updateViaCache: 'none' }).then(function(registration){
-        function activateWaiting(){
-          if(registration.waiting) registration.waiting.postMessage({type:'SKIP_WAITING'});
+    navigator.serviceWorker.register('sw.js?v=20261227-picker-direct2', { scope: './', updateViaCache: 'none' }).then(function(registration){
+      swRegistration = registration;
+      function activateWaiting(){
+        if(registration.waiting){
+          if(versionBadge) versionBadge.classList.add('updateReady');
+          registration.waiting.postMessage({type:'SKIP_WAITING'});
         }
-        registration.addEventListener('updatefound', function(){
-          var worker = registration.installing;
-          if(!worker) return;
-          worker.addEventListener('statechange', function(){
-            if(worker.state === 'installed' && navigator.serviceWorker.controller) activateWaiting();
-          });
+      }
+      registration.addEventListener('updatefound', function(){
+        var worker = registration.installing;
+        if(!worker) return;
+        worker.addEventListener('statechange', function(){
+          if(worker.state === 'installed' && navigator.serviceWorker.controller){
+            if(versionBadge) versionBadge.classList.add('updateReady');
+            activateWaiting();
+          }
         });
-        activateWaiting();
-        function checkForUpdate(){ registration.update().then(activateWaiting).catch(function(){}); }
-        checkForUpdate();
-        window.addEventListener('focus', checkForUpdate);
-        document.addEventListener('visibilitychange', function(){
-          if(document.visibilityState === 'visible') checkForUpdate();
-        });
-      }).catch(function(){});
-    });
+      });
+      activateWaiting();
+      function checkForUpdate(){ registration.update().then(activateWaiting).catch(function(){}); }
+      checkForUpdate();
+      window.addEventListener('focus', checkForUpdate);
+      window.addEventListener('pageshow', checkForUpdate);
+      document.addEventListener('visibilitychange', function(){
+        if(document.visibilityState === 'visible') checkForUpdate();
+      });
+      window.setInterval(checkForUpdate, 60000);
+    }).catch(function(){});
   }
 })();
 </script>
-<script src="config.js?v=20261227-picker-touch1"></script>
+<script src="config.js?v=20261227-picker-direct2"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="real.js?v=20261227-picker-touch1"></script>
+<script src="real.js?v=20261227-picker-direct2"></script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 /* GYMK Coach service worker.
    Cache only the public app shell. Never cache Supabase/Auth/API,
    signed/private videos, account data, or any cross-origin response. */
-const CACHE = 'gymk-coach-shell-v2-20261227-picker-touch1';
+const CACHE = 'gymk-coach-shell-v3-20261227-picker-direct2';
 const SHELL = [
   './',
   './index.html',
@@ -30,6 +30,8 @@ self.addEventListener('activate', event => {
     caches.keys()
       .then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key))))
       .then(() => self.clients.claim())
+      .then(() => self.clients.matchAll({type:'window', includeUncontrolled:true}))
+      .then(clients => clients.forEach(client => client.postMessage({type:'GYMK_SW_UPDATED', cache:CACHE})))
   );
 });
 
@@ -69,15 +71,14 @@ async function networkFirst(request, fallbackUrl) {
     return response;
   });
 
-  // On a slow phone connection, do not leave navigation/code hanging forever
-  // when a shell copy exists. The network request still completes in the
-  // background and refreshes the cache; controllerchange reloads once when
-  // a new service worker takes over.
+  // Navigation/code must not be trapped on a stale shell merely because the
+  // phone connection is slow. Wait for the network first; only use cache if
+  // the network fails or takes an extreme 12 seconds.
   const cached = await cachedPromise;
   if (!cached) return networkPromise;
   return Promise.race([
     networkPromise,
-    new Promise(resolve => setTimeout(() => resolve(cached), 4500))
+    new Promise((resolve, reject) => setTimeout(() => reject(new Error('network timeout')), 12000))
   ]).catch(() => cached);
 }
 
