@@ -1308,7 +1308,7 @@ function fmtDay(iso){
   try{ return new Date(iso + 'T12:00:00').toLocaleDateString('ar-EG', {weekday:'long', day:'numeric', month:'long'}); }
   catch(e){ return iso; }
 }
-function mapTrainee(profile, progRow, logs, nutritionRow, notes, checkins){
+function mapTrainee(profile, progRow, logs, nutritionRow, notes, checkins, levelRow){
   const programme = progRow ? clone(progRow.programme) : mkProg('لسه مفيش برنامج', 'هيتحدد مع المدرب', 6, [{name:'يوم 1', items:[]}]);
   if(!programme.days || !programme.days.length) programme.days = [{name:'يوم 1', items:[]}];
   programme.days.forEach((d, di) => { d.items = d.items || []; d.items.forEach((it, ii) => { if(!it.uid) it.uid = 'd' + di + 'i' + ii; if(it.customSnapshot) registerCustomSnapshot(it.customSnapshot); }); });
@@ -1364,6 +1364,7 @@ function mapTrainee(profile, progRow, logs, nutritionRow, notes, checkins){
     rawCheckins: (checkins || []).slice()
   };
   if(progRow){ REAL.programmeIdByTrainee[t.id] = progRow.id; REAL.versionByTrainee[t.id] = progRow.version || 1; }
+  if(levelRow) levelApplyToTrainee(t, levelRow);
   return t;
 }
 function hydrateTodayLogs(tid, logs){
@@ -1410,13 +1411,15 @@ async function loadCoachData(){
     }
   }
   REAL.dashboardData = {logs, checkins, programmes, nutrition, links: links.data || []};
+  await levelLoadForCoach(ids);
   await loadCustomExercises();
   trainees = profiles.map(p => mapTrainee(p,
     programmes.find(x => x.trainee_id === p.id),
     logs.filter(x => x.trainee_id === p.id),
     nutrition.find(x => x.trainee_id === p.id),
     notes.filter(x => x.trainee_id === p.id),
-    checkins.filter(x => x.trainee_id === p.id)));
+    checkins.filter(x => x.trainee_id === p.id),
+    REAL.levelByTrainee[p.id] || null));
   trainees.forEach(t => hydrateTodayLogs(t.id, logs.filter(x => x.trainee_id === t.id)));
   const today = new Date().toISOString().slice(0, 10);
   S.checkins = new Set(logs.filter(l => l.log_date === today).map(l => l.trainee_id)).size;
@@ -1449,9 +1452,10 @@ async function loadTraineeData(){
   ]);
   [pg, lg, nu, ck].forEach(r => { if(r.error) throw r.error; });
   REAL.dashboardData = {logs: lg.data || [], checkins: ck.data || [], programmes: pg.data || [], nutrition: nu.data || [], links: links.data || []};
+  if(link) await levelLoadOwn();
   await loadSubscriptions();
   await loadCustomExercises();
-  const self = mapTrainee(REAL.profile, (pg.data || [])[0], lg.data || [], (nu.data || [])[0], [], ck.data || []);
+  const self = mapTrainee(REAL.profile, (pg.data || [])[0], lg.data || [], (nu.data || [])[0], [], ck.data || [], REAL.ownLevelAssessment);
   trainees = [self];
   hydrateTodayLogs(me, lg.data || []);
   S.coachProfile = coach
@@ -4014,7 +4018,625 @@ openExercise = function(id, addToDay){
 };
 
 /* ---------- actions ---------- */
-Object.assign(ACTIONS, {
+
+/* ============================================================================
+   Level assessment questionnaire (28-12)
+   Trainee answers first-login questions; coach reviews and chooses final
+   level. The assistant only proposes from the answers — it never imposes or
+   auto-sends a training/nutrition plan.
+   ============================================================================ */
+REAL.levelByTrainee = {};
+REAL.ownLevelAssessment = null;
+REAL.levelError = '';
+REAL.levelStep = 0;
+REAL.levelDraft = null;
+REAL.levelEditing = false;
+REAL.levelBusy = false;
+REAL.levelMsg = '';
+REAL.levelFinalDraft = {};
+const LEVEL_SECTIONS = [
+  {id:'basics', title:'بياناتك وهدفك', desc:'الأساسيات اللي المدرب هيبني عليها السعرات والجدول.', fields:[
+    ['goal','هدفك الأساسي','select',['خسارة دهون','بناء عضل','إعادة تكوين','أداء وقوة'],'',0,1],
+    ['sex','الجنس','select',['ذكر','أنثى'],'',0,1],
+    ['age','السن','number','','بالسنين',0,1,12,90,1],
+    ['height','الطول (سم)','number','','مثال: 175',0,1,120,220,1],
+    ['weight','الوزن الحالي (كجم)','number','','اوزن الصبح لو تقدر',0,1,35,250,.1],
+    ['waist','محيط الوسط (سم) — اختياري','number','','عند السرة، من غير ما تشد بطنك',0,0,40,220,.1],
+    ['targetW','الوزن اللي عايز توصله (كجم)','number','','تقريبي، والمدرب هيراجعه معاك',0,0,35,250,.1],
+    ['weeks','عايز توصله في كام أسبوع؟','number','','لو مش عارف سيبها فاضية',0,0,2,104,1]
+  ]},
+  {id:'health', title:'صحتك وإصاباتك', desc:'دي أسئلة فرز أمان، مش تشخيص. لو في مشكلة طبية المدرب هيوجّهك للمختص المناسب.', fields:[
+    ['heart','عندك مشكلة قلب أو ألم صدر مع المجهود؟','select',['لا','أيوه','مش عارف'],'',0,1],
+    ['bloodPressure','ضغط الدم','select',['طبيعي','عالي','واطي','مش عارف'],'',0,1],
+    ['medications','بتاخد أدوية بانتظام؟ اكتبها','textarea','','اكتب «لا يوجد» لو ما بتاخدش',1,1],
+    ['injuries','إصابات أو عمليات سابقة؟','textarea','','اكتب مكانها ولسه بتأثر عليك ولا لا، أو «لا يوجد»',1,1],
+    ['painNow','في ألم حاليًا؟ فين وشدته كام من 10؟','textarea','','اكتب «لا يوجد» لو تمام. ما تعملش أي اختبار بيوجعك',1,1],
+    ['flags','عندك أي حاجة من دول؟','chips',['سكري','مرض كلى','حمل','اضطراب أكل','أدوية مزمنة','ألم/إصابة','لا يوجد'],'اختار كل اللي ينطبق',1,0],
+    ['doctorClearance','الدكتور قالك حدود معينة للتمرين أو الأكل؟','textarea','','اكتبها زي ما قالها، أو «لا يوجد»',1,0]
+  ]},
+  {id:'history', title:'خبرتك وسرعة تقدمك', desc:'سنين التمرين لوحدها مش مستوى؛ الأهم بتتقدم كل قد إيه ولسه بتزيد ولا واقف.', fields:[
+    ['trainingYears','بقالك قد إيه بتتمرن مقاومة/حديد؟','select',['لسه ما بدأتش','أقل من 6 شهور','6 شهور لسنة','1–2 سنة','2–4 سنين','أكتر من 4 سنين'],'',0,1],
+    ['currentSessions','بتتمرن كام مرة في الأسبوع دلوقتي؟','number','','0 لو واقف حاليًا',0,1,0,7,1],
+    ['currentSplit','تقسيمتك الحالية','select',['لسه ما عنديش','فل بودي','أبر / لور','دفع / سحب / رجلين','عضلة كل يوم','تمرين بيت / وزن جسم','أخرى'],'',0,1],
+    ['consistency','انتظامك آخر 3 شهور','select',['منتظم جدًا','منتظم أغلب الوقت','متقطع','واقف من فترة'],'',0,1],
+    ['progressionRate','بتقدر تزود وزن أو عدات كل قد إيه؟','select',['كل تمرينة تقريبًا','كل أسبوع أو أسبوعين','كل شهر أو أكتر','واقف ومش بتقدم','لسه ما أعرفش'],'دي من أهم علامات المستوى الحقيقي',1,1],
+    ['plateau','أطول فترة وقفت فيها من غير تقدم؟','select',['ما وقفتش','أقل من شهر','1–3 شهور','أكتر من 3 شهور','مش عارف'],'',0,1],
+    ['technique','ثقتك في تكنيك التمارين الأساسية','select',['لسه بتعلم','متوسطة','كويسة','ممتازة وبصور نفسي وبصحح'],'',0,1],
+    ['weakSide','حاسس ناحية أضعف من ناحية؟','select',['لا','يمين أضعف','شمال أضعف','مش عارف'],'في التمارين بدراع أو رجل واحدة',0,1],
+    ['canSendVideo','تقدر تبعت فيديو سكوات وضغط للمدرب؟','select',['أيوه','لا','مش دلوقتي'],'بيساعد المدرب يشوف الحركة بدل التخمين',0,0]
+  ]},
+  {id:'strength', title:'قوتك الحالية', desc:'ما تجربش أقصى وزن لوحدك. اكتب وزن آمن عملت بيه 3–6 عدات قبل كده، أو اختار «ما جربتش».', fields:[
+    ['benchStatus','بنش برس بالبار','select',['عندي رقم آمن','ما جربتش / مش عارف'],'',0,1],
+    ['benchKg','وزن البنش الآمن (كجم)','number','','البار + الطارات',0,0,0,400,.5],
+    ['benchReps','عملت بيه كام عدة؟','number','','يفضل 3–6 عدات',0,0,1,20,1],
+    ['squatStatus','سكوات بالبار','select',['عندي رقم آمن','ما جربتش / مش عارف'],'',0,1],
+    ['squatKg','وزن السكوات الآمن (كجم)','number','','البار + الطارات',0,0,0,500,.5],
+    ['squatReps','عملت بيه كام عدة؟','number','','يفضل 3–6 عدات',0,0,1,20,1],
+    ['deadliftStatus','ديدليفت','select',['عندي رقم آمن','ما جربتش / مش عارف'],'',0,1],
+    ['deadliftKg','وزن الديدليفت الآمن (كجم)','number','','البار + الطارات',0,0,0,600,.5],
+    ['deadliftReps','عملت بيه كام عدة؟','number','','يفضل 3–6 عدات',0,0,1,20,1],
+    ['ohpStatus','ضغط كتف واقف بالبار','select',['عندي رقم آمن','ما جربتش / مش عارف'],'',0,1],
+    ['ohpKg','وزن ضغط الكتف الآمن (كجم)','number','','البار + الطارات',0,0,0,300,.5],
+    ['ohpReps','عملت بيه كام عدة؟','number','','يفضل 3–6 عدات',0,0,1,20,1],
+    ['rir','لو وقفت عند 10 عدات وكنت تقدر تعمل 14، فاضل كام عدة؟','select',['4 عدات','10 عدات','14 عدة','مش فاهم لسه'],'ده معنى RIR: العدات اللي كانت لسه فيك',1,1],
+    ['spotter','عندك حد يسندك في التمارين التقيلة؟','select',['أيوه','لا','أحيانًا'],'لو لا، ما تجربش أقصى وزن لوحدك',1,1]
+  ]},
+  {id:'performance', title:'تحملك وحركتك', desc:'اعمل بس اللي تعرفه وبأمان. سيب أي اختبار فاضي لو ما جربتوش أو بيوجعك، والمدرب هيكمله معاك.', fields:[
+    ['gripKg','قوة قبضة الإيد (كجم) — لو اتقاست','number','','بجهاز قياس القبضة بس',0,0,0,120,.1],
+    ['deadHangSec','تتعلق في العقلة كام ثانية؟','number','','من غير ما تنزل، وبقبضة ثابتة',0,0,0,600,1],
+    ['pushups','ضغط متواصل كام عدة؟','number','','بتكنيك نضيف لحد ما تقف',0,0,0,300,1],
+    ['pullups','عقلة كاملة كام عدة؟','number','','من تعليق كامل لحد ما دقنك تعدي البار',0,0,0,100,1],
+    ['situpsMinute','تمرين بطن في دقيقة كام عدة؟','number','','سيبه فاضي لو ما جربتش',0,0,0,200,1],
+    ['plankSec','بلانك كام ثانية؟','number','','لحد ما شكلك يبوظ أو تقف',0,0,0,1800,1],
+    ['restingHeartRate','نبض الراحة (نبضة/دقيقة) — لو تعرفه','number','','الصبح قبل ما تقوم من السرير',0,0,30,160,1],
+    ['cardioTest','أحسن وصف لجريك/نفسك','select',['ما جربتش','أمشي بسرعة وأتعب','أجري 1 كم بصعوبة','أجري 3 كم متواصل','أجري 5 كم أو أكتر متواصل'],'من غير ما تضغط على نفسك عشان تجاوب',1,1],
+    ['ankleMobility','اختبار الكاحل: صوابعك على بعد 10 سم من الحيطة، ركبتك لمست الحيطة وكعبك ثابت؟','select',['أيوه، والكعب ثابت','لا، الكعب بيترفع','ما جربتش','بيوجعني'],'اعمله بهدوء ووقف لو في ألم',1,1],
+    ['movementIssues','إيه بيصعب عليك في السكوات أو الضغط؟','textarea','','مثال: كعبي بيترفع، ضهري بيقوس، كتفي بيوجعني — أو «لا يوجد»',1,0]
+  ]},
+  {id:'lifestyle', title:'وقتك وأكلك', desc:'عشان التقسيمة والأكل يبقوا على قد حياتك وميزانيتك، مش جدول جاهز وخلاص.', fields:[
+    ['trainDays','تقدر تتمرن كام يوم في الأسبوع؟','number','','أيام تقدر تلتزم بيها فعلًا',0,1,1,7,1],
+    ['preferredDays','أيام مفضلة؟','text','','مثال: سبت، اتنين، أربع',0,0],
+    ['sessionMinutes','التمرينة تقدر تبقى كام دقيقة؟','number','','من غير وقت المواصلات',0,1,20,240,5],
+    ['equip','هتتمرن فين وبإيه؟','select',['جيم كامل','دمبل في البيت','وزن الجسم'],'',0,1],
+    ['job','طبيعة يومك وشغلك','select',['مكتبي','حركة متوسطة','شغل بدني'],'',0,1],
+    ['steps','خطواتك اليومية تقريبًا','number','','متوسط اليوم العادي',0,1,0,40000,100],
+    ['sleep','بتنام كام ساعة؟','number','','متوسط الليلة',0,1,3,14,.5],
+    ['mealsPerDay','تقدر تاكل كام وجبة في اليوم؟','number','','وجبات رئيسية وسناكس',0,1,1,8,1],
+    ['budget','ميزانية الأكل','select',['منخفضة','متوسطة','عالية'],'',0,1],
+    ['prefs','أكل بتحبه ويسهّل عليك الالتزام','textarea','','مثال: أكل بيتي، فراخ، بطاطس',1,0],
+    ['allergies','حساسية أو أكل ممنوع طبيًا','textarea','','اكتب «لا يوجد» لو مفيش',1,1],
+    ['dislikes','أكل ما بتحبوش أو صعب عليك','textarea','','عشان ما يتحطش في الجدول',1,0],
+    ['notesForCoach','أي حاجة تانية عايز المدرب يعرفها؟','textarea','','ظروفك، هدفك بالتفصيل، أو سؤالك للمدرب',1,0]
+  ]}
+];
+const LEVEL_FIELD_MAP = {};
+LEVEL_SECTIONS.forEach(sec => sec.fields.forEach(f => { LEVEL_FIELD_MAP[f[0]] = f; }));
+function levelDefaults(){
+  return {flags:[], benchStatus:'ما جربتش / مش عارف', squatStatus:'ما جربتش / مش عارف',
+    deadliftStatus:'ما جربتش / مش عارف', ohpStatus:'ما جربتش / مش عارف'};
+}
+function levelNum(v){ const n = Number(v); return isFinite(n) && n > 0 ? n : 0; }
+function levelCleanAnswers(src){
+  const out = Object.assign(levelDefaults(), (src && typeof src === 'object') ? clone(src) : {});
+  if(!Array.isArray(out.flags)) out.flags = [];
+  out.flags = out.flags.filter(x => typeof x === 'string').slice(0, 10);
+  Object.keys(out).forEach(k => {
+    if(typeof out[k] === 'string') out[k] = out[k].slice(0, 1500);
+  });
+  return out;
+}
+function levelDraftKey(){ return 'gymk_level_draft_' + (REAL.profile ? REAL.profile.id : ''); }
+function levelEnsureDraft(){
+  if(REAL.levelDraft) return REAL.levelDraft;
+  let local = null;
+  try{ local = JSON.parse(localStorage.getItem(levelDraftKey()) || 'null'); }catch(e){}
+  const row = REAL.ownLevelAssessment;
+  const rowTime = row && row.updated_at ? new Date(row.updated_at).getTime() : 0;
+  if(local && local.answers && (!row || (local.savedAt || 0) >= rowTime)){
+    REAL.levelDraft = levelCleanAnswers(local.answers);
+    REAL.levelStep = Math.min(LEVEL_SECTIONS.length - 1, Math.max(0, Number(local.step) || 0));
+  }else{
+    REAL.levelDraft = levelCleanAnswers(row ? row.answers : {});
+  }
+  return REAL.levelDraft;
+}
+function levelSaveLocal(){
+  try{
+    localStorage.setItem(levelDraftKey(), JSON.stringify({
+      answers: levelCleanAnswers(REAL.levelDraft), step: REAL.levelStep, savedAt: Date.now()
+    }));
+  }catch(e){}
+}
+function levelFieldAnswered(a, f){
+  const v = a[f[0]];
+  if(f[2] === 'chips') return Array.isArray(v) && v.length > 0;
+  return v !== undefined && v !== null && String(v).trim() !== '';
+}
+function levelProgress(a){
+  const all = [];
+  LEVEL_SECTIONS.forEach(sec => sec.fields.forEach(f => all.push(f)));
+  const done = all.filter(f => levelFieldAnswered(a, f)).length;
+  return {done, total: all.length, pct: Math.round(done * 100 / all.length)};
+}
+function levelValidateSection(idx, a){
+  const sec = LEVEL_SECTIONS[idx];
+  for(const f of sec.fields){
+    if(f[6] && !levelFieldAnswered(a, f)) return 'كمّل خانة «' + f[1] + '» قبل ما تكمل.';
+    if(f[2] === 'number' && levelFieldAnswered(a, f)){
+      const n = Number(a[f[0]]);
+      if(!isFinite(n) || (f[7] !== undefined && n < f[7]) || (f[8] !== undefined && n > f[8]))
+        return 'راجع خانة «' + f[1] + '» — الرقم بره النطاق المعقول.';
+    }
+  }
+  if(sec.id === 'strength'){
+    const lifts = [['bench','البنش'],['squat','السكوات'],['deadlift','الديدليفت'],['ohp','ضغط الكتف']];
+    for(const [key,label] of lifts){
+      if(a[key + 'Status'] === 'عندي رقم آمن' && (!levelNum(a[key + 'Kg']) || !levelNum(a[key + 'Reps'])))
+        return 'اكتب وزن وعدات ' + label + '، أو اختار «ما جربتش / مش عارف».';
+    }
+  }
+  return '';
+}
+function levelValidateAll(a){
+  for(let i = 0; i < LEVEL_SECTIONS.length; i++){
+    const err = levelValidateSection(i, a);
+    if(err) return {error: err, step: i};
+  }
+  return {error:'', step:0};
+}
+function levelEst1rm(kg, reps){
+  kg = levelNum(kg); reps = levelNum(reps);
+  if(!kg || !reps) return 0;
+  if(reps === 1) return kg;
+  return kg * (1 + reps / 30);
+}
+function levelScoreFromRatio(ratio, cuts){
+  if(!ratio) return null;
+  if(ratio < cuts[0]) return 1;
+  if(ratio < cuts[1]) return 2;
+  return 3;
+}
+function levelName(score){ return score < 1.5 ? 'مبتدئ' : score < 2.5 ? 'متوسط' : 'متقدم'; }
+function levelSuggestion(raw){
+  const a = levelCleanAnswers(raw);
+  const domains = [], reasons = [], gaps = [], warnings = [];
+  const addDomain = (name, score, weight, reason) => {
+    if(score === null || score === undefined || !isFinite(score)) return;
+    domains.push({name, score: Math.round(score * 100) / 100, level: levelName(score), weight});
+    if(reason) reasons.push(reason);
+  };
+  const progMap = {'كل تمرينة تقريبًا':1,'كل أسبوع أو أسبوعين':2,'كل شهر أو أكتر':3,
+    'واقف ومش بتقدم':1,'لسه ما أعرفش':null};
+  addDomain('سرعة التقدم', progMap[a.progressionRate], 3,
+    a.progressionRate ? 'سرعة تقدمه: ' + a.progressionRate + '.' : '');
+  if(a.progressionRate === 'واقف ومش بتقدم')
+    warnings.push('التقدم واقف؛ ده ممكن يكون مستوى متقدم محتاج تخطيط أطول، أو برنامج/استشفاء مش مناسب — المدرب يراجع آخر أسابيع قبل الحكم.');
+  if(a.progressionRate === 'لسه ما أعرفش') gaps.push('سرعة التقدم لسه مش معروفة؛ هتتضح بعد 3–4 أسابيع متابعة.');
+  const yearsScore = {'لسه ما بدأتش':1,'أقل من 6 شهور':1,'6 شهور لسنة':1.3,'1–2 سنة':1.7,'2–4 سنين':2.2,'أكتر من 4 سنين':2.6}[a.trainingYears];
+  addDomain('سنين وانتظام التمرين', yearsScore, 1,
+    a.trainingYears ? 'خبرته المعلنة: ' + a.trainingYears + '، والانتظام: ' + (a.consistency || 'غير مذكور') + '.' : '');
+  const bw = levelNum(a.weight), female = a.sex === 'أنثى';
+  const liftDefs = [
+    ['bench','بنش برس',[.75,1.5]], ['squat','سكوات',[1,1.75]],
+    ['deadlift','ديدليفت',[1.25,2]], ['ohp','ضغط كتف',[.55,.9]]
+  ];
+  const liftScores = [], liftDetails = [];
+  liftDefs.forEach(([key,label,cuts]) => {
+    if(a[key + 'Status'] !== 'عندي رقم آمن'){ gaps.push('رقم ' + label + ' الآمن مش معروف.'); return; }
+    const est = levelEst1rm(a[key + 'Kg'], a[key + 'Reps']);
+    const ratio = bw ? est / bw : 0;
+    const adjusted = female ? ratio / .65 : ratio;
+    const score = levelScoreFromRatio(adjusted, cuts);
+    if(score) liftScores.push(score);
+    liftDetails.push({key,label,kg:levelNum(a[key+'Kg']),reps:levelNum(a[key+'Reps']),
+      estimated1rm:Math.round(est*10)/10,ratio:Math.round(ratio*100)/100,level:score?levelName(score):'غير معروف'});
+  });
+  if(liftScores.length){
+    addDomain('القوة النسبية لوزن الجسم', liftScores.reduce((x,y)=>x+y,0)/liftScores.length, 3,
+      'القوة النسبية من ' + liftScores.length + ' تمرين أساسي، بأرقام آمنة 3–6 عدات مش أقصى وزن مفاجئ.');
+  }
+  const endurance = [];
+  const push = levelNum(a.pushups), pull = levelNum(a.pullups), hang = levelNum(a.deadHangSec);
+  const sit = levelNum(a.situpsMinute), plank = levelNum(a.plankSec), grip = levelNum(a.gripKg);
+  if(push) endurance.push(push <= 16 ? 1 : push <= 28 ? 2 : 3);
+  else gaps.push('اختبار الضغط مش متسجل.');
+  if(pull || String(a.pullups) === '0') endurance.push(pull <= 4 ? 1 : pull <= 8 ? 2 : 3);
+  else gaps.push('اختبار العقلة مش متسجل.');
+  if(hang) endurance.push(hang < 45 ? 1 : hang < 90 ? 2 : 3);
+  else gaps.push('اختبار التعلق مش متسجل.');
+  if(sit) endurance.push(sit < 25 ? 1 : sit < 40 ? 2 : 3);
+  if(plank) endurance.push(plank < 60 ? 1 : plank < 120 ? 2 : 3);
+  if(grip) endurance.push(grip < 27 ? 1 : grip < 45 ? 2 : 3);
+  const cardioScore = {'ما جربتش':null,'أمشي بسرعة وأتعب':1,'أجري 1 كم بصعوبة':1.5,
+    'أجري 3 كم متواصل':2.3,'أجري 5 كم أو أكتر متواصل':3}[a.cardioTest];
+  if(cardioScore) endurance.push(cardioScore);
+  if(endurance.length) addDomain('التحمل والقبضة والقلب', endurance.reduce((x,y)=>x+y,0)/endurance.length, 1.5,
+    'التحمل اتقاس من الاختبارات اللي جاوب عليها بس، واللي سابه فاضي ما اتحسبش ضده.');
+  const moveScores = [];
+  if(a.technique) moveScores.push({'لسه بتعلم':1,'متوسطة':1.7,'كويسة':2.4,'ممتازة وبصور نفسي وبصحح':3}[a.technique] || 1.5);
+  if(a.rir) moveScores.push(a.rir === '4 عدات' ? 2.5 : 1.2);
+  if(a.ankleMobility === 'أيوه، والكعب ثابت') moveScores.push(2.5);
+  if(a.ankleMobility === 'لا، الكعب بيترفع') moveScores.push(1.2);
+  if(moveScores.length) addDomain('التكنيك والحركة وفهم الجهد', moveScores.reduce((x,y)=>x+y,0)/moveScores.length, 1.5,
+    a.rir === '4 عدات' ? 'فاهم RIR: لو وقف عند 10 وكان يقدر يعمل 14، فاضل 4 عدات.' : 'لسه محتاج يتعلم RIR عمليًا مع المدرب.');
+  if(a.ankleMobility === 'لا، الكعب بيترفع') warnings.push('الكعب بيترفع في اختبار الكاحل؛ راجع مرونة الكاحل وشكل السكوات قبل تحميل تقيل.');
+  if(a.ankleMobility === 'بيوجعني') warnings.push('اختبار الكاحل بيوجعه؛ وقف الاختبار وراجع الألم قبل السكوات التقيل.');
+  if(a.weakSide && a.weakSide !== 'لا' && a.weakSide !== 'مش عارف')
+    warnings.push('في ناحية أضعف (' + a.weakSide + ')؛ ضيف شغل أحادي وراقب الفرق.');
+  const waist = levelNum(a.waist), height = levelNum(a.height);
+  if(waist && height && waist > height / 2)
+    warnings.push('محيط الوسط أكبر من نص الطول؛ علامة تستاهل متابعة صحية وقياس دوري، مش تشخيص لوحدها.');
+  if(a.heart === 'أيوه' || a.bloodPressure === 'عالي')
+    warnings.push('في علامة قلب/ضغط؛ خليك محافظ ووجهه لمختص قبل الشدة العالية أو اختبارات أقصى مجهود.');
+  if(a.painNow && !/لا يوجد|تمام|مفيش/.test(a.painNow))
+    warnings.push('في ألم حالي مذكور؛ ما تبنيش تمرين فوق الألم وراجع الحركة والمدى الآمن.');
+  if((a.flags || []).some(f => f !== 'لا يوجد'))
+    warnings.push('في علامات طبية/إصابة مختارة؛ المساعد ما بيشخصش ولا بيوصف علاج، والمدرب يراجع ويحول للمختص عند الحاجة.');
+  if(a.spotter === 'لا') warnings.push('ما عندوش حد يسنده؛ ما تطلبش أقصى وزن لوحده، واستخدم أرقام آمنة وRIR.');
+  const totalWeight = domains.reduce((s,d)=>s+d.weight,0);
+  const score = totalWeight ? domains.reduce((s,d)=>s+d.score*d.weight,0)/totalWeight : 1;
+  const answeredTests = liftScores.length + endurance.length + moveScores.length;
+  let confidence = 35 + Math.min(30, domains.length * 7) + Math.min(25, answeredTests * 3);
+  if(a.progressionRate === 'لسه ما أعرفش') confidence -= 12;
+  if(!liftScores.length) confidence -= 15;
+  confidence = Math.max(20, Math.min(92, Math.round(confidence)));
+  const suggested = levelName(score);
+  reasons.push('المستوى المقترح «' + suggested + '» من متوسط مجالات مختلفة، مش من سنين التمرين لوحدها.');
+  reasons.push('الحكم الأدق بيبان بعد 3–4 أسابيع متابعة للأوزان والعدات والاستشفاء.');
+  return {level:suggested, score:Math.round(score*100)/100, confidence, domains,
+    reasons:reasons.slice(0,8), gaps:[...new Set(gaps)].slice(0,10),
+    warnings:[...new Set(warnings)].slice(0,10), lifts:liftDetails,
+    progress:levelProgress(a), generatedAt:new Date().toISOString()};
+}
+function levelApplyToTrainee(t, row){
+  if(!t || !row) return t;
+  const a = levelCleanAnswers(row.answers || {});
+  const suggestion = levelSuggestion(a);
+  t.levelAssessment = row;
+  t.levelSuggestion = suggestion;
+  t.level = row.final_level || row.suggested_level || suggestion.level;
+  if(a.goal) t.goal = a.goal;
+  if(levelNum(a.trainDays)){
+    t.days = Math.min(7, Math.max(1, Math.round(levelNum(a.trainDays))));
+    const patterns = {1:[0],2:[0,3],3:[0,2,4],4:[0,1,3,4],5:[0,1,2,3,4],6:[0,1,2,3,4,5],7:[0,1,2,3,4,5,6]};
+    t.trainDays = patterns[t.days] || [0,2,4];
+  }
+  const flags = (a.flags || []).filter(f => f !== 'لا يوجد');
+  const medParts = [];
+  if(a.heart === 'أيوه') medParts.push('مشكلة قلب/ألم صدر مع المجهود');
+  if(a.bloodPressure && a.bloodPressure !== 'طبيعي') medParts.push('ضغط الدم: ' + a.bloodPressure);
+  if(a.medications && !/لا يوجد|مفيش/.test(a.medications)) medParts.push('أدوية: ' + a.medications);
+  if(a.injuries && !/لا يوجد|مفيش/.test(a.injuries)) medParts.push('إصابات: ' + a.injuries);
+  if(a.painNow && !/لا يوجد|مفيش|تمام/.test(a.painNow)) medParts.push('ألم حالي: ' + a.painNow);
+  if(a.doctorClearance && !/لا يوجد|مفيش/.test(a.doctorClearance)) medParts.push('حدود الدكتور: ' + a.doctorClearance);
+  if(a.movementIssues && !/لا يوجد|مفيش/.test(a.movementIssues)) medParts.push('حركة: ' + a.movementIssues);
+  t.ai = Object.assign({}, t.ai || {}, {
+    sex:a.sex || (t.ai && t.ai.sex) || 'ذكر', age:levelNum(a.age) || (t.ai && t.ai.age) || 28,
+    height:levelNum(a.height) || (t.ai && t.ai.height) || 175,
+    weight:levelNum(a.weight) || (t.ai && t.ai.weight) || 80,
+    waist:levelNum(a.waist) || '', goal:a.goal || (t.ai && t.ai.goal) || 'بناء عضل',
+    targetW:levelNum(a.targetW) || levelNum(a.weight) || (t.ai && t.ai.targetW) || 80,
+    weeks:levelNum(a.weeks) || (t.ai && t.ai.weeks) || 12,
+    job:a.job || (t.ai && t.ai.job) || 'مكتبي', steps:levelNum(a.steps) || (t.ai && t.ai.steps) || 6000,
+    trainDays:t.days || levelNum(a.trainDays) || 3, exp:t.level,
+    equip:a.equip || (t.ai && t.ai.equip) || 'جيم كامل',
+    sleep:levelNum(a.sleep) || (t.ai && t.ai.sleep) || 7,
+    prefs:[a.prefs, a.mealsPerDay ? 'يقدر على ' + a.mealsPerDay + ' وجبات/يوم' : ''].filter(Boolean).join(' — '),
+    budget:a.budget || (t.ai && t.ai.budget) || 'متوسطة',
+    allergies:a.allergies || 'لا يوجد', dislikes:a.dislikes || '',
+    flags, medNotes:medParts.join(' • ')
+  });
+  if(row.status === 'submitted') t.constraint = 'إجابات تحديد المستوى وصلت — مستني مراجعة المدرب';
+  else if(row.status === 'reviewed') t.constraint = 'المستوى النهائي من المدرب: ' + (row.final_level || t.level);
+  else if(row.status === 'draft') t.constraint = 'بدأ أسئلة تحديد المستوى ولسه ما بعتهاش';
+  return t;
+}
+async function levelLoadForCoach(ids){
+  REAL.levelByTrainee = {}; REAL.levelError = '';
+  if(!ids || !ids.length) return;
+  try{
+    const res = await REAL.sb.from('trainee_level_assessments').select('*').in('trainee_id', ids);
+    if(res.error) throw res.error;
+    (res.data || []).forEach(row => { REAL.levelByTrainee[row.trainee_id] = row; });
+  }catch(err){ REAL.levelError = errAr(err); }
+}
+async function levelLoadOwn(){
+  REAL.ownLevelAssessment = null; REAL.levelError = '';
+  try{
+    const res = await REAL.sb.from('trainee_level_assessments').select('*')
+      .eq('trainee_id', REAL.profile.id).maybeSingle();
+    if(res.error) throw res.error;
+    REAL.ownLevelAssessment = res.data || null;
+    if(res.data) REAL.levelByTrainee[res.data.trainee_id] = res.data;
+  }catch(err){ REAL.levelError = errAr(err); }
+}
+function levelFieldHtml(f, a){
+  const key=f[0], label=f[1], type=f[2], opts=f[3], hint=f[4], wide=f[5] === 1 || f[5] === true;
+  const required=f[6] === 1 || f[6] === true;
+  const val=a[key] === undefined || a[key] === null ? '' : a[key];
+  let control='';
+  if(type === 'select'){
+    control='<select class="inp" '+ACh('levelInput',key)+' aria-label="'+esc(label)+'">'+
+      '<option value="">اختر…</option>'+opts.map(o=>'<option value="'+esc(o)+'"'+(val===o?' selected':'')+'>'+esc(o)+'</option>').join('')+'</select>';
+  }else if(type === 'chips'){
+    const chosen=Array.isArray(val)?val:[];
+    control='<div class="levelChoiceRow">'+opts.map(o=>'<button type="button" class="chip'+(chosen.includes(o)?' on':'')+
+      '" '+A('levelFlag',o)+' aria-pressed="'+chosen.includes(o)+'">'+esc(o)+'</button>').join('')+'</div>';
+  }else if(type === 'textarea'){
+    control='<textarea class="inp" rows="3" '+AIn('levelInput',key)+' aria-label="'+esc(label)+'">'+esc(val)+'</textarea>';
+  }else{
+    const attrs=type==='number'?' inputmode="decimal" step="'+(f[9]||'any')+'"':'';
+    control='<input class="inp" type="'+type+'"'+attrs+' value="'+esc(val)+'" '+AIn('levelInput',key)+' aria-label="'+esc(label)+'">';
+  }
+  return '<div class="field'+(wide?' wide':'')+'"><label class="f">'+esc(label)+(required?' *':'')+'</label>'+control+
+    (hint?'<span class="levelHint">'+esc(hint)+'</span>':'')+'</div>';
+}
+function levelQuestionnaireHtml(t){
+  const a=levelEnsureDraft(), sec=LEVEL_SECTIONS[REAL.levelStep], prog=levelProgress(a);
+  const row=REAL.ownLevelAssessment;
+  return '<section class="card hero"><span class="tag y">قبل البرنامج</span>'+
+    '<h1 style="margin-top:10px">أسئلة تحديد مستواك الحقيقي</h1>'+
+    '<p class="sub">جاوب على قد ما تعرف وبأمان. إجاباتك هتروح لمدربك بس، وهو اللي هيحدد مستواك النهائي ويعملك جدول تمرين وأكل على مقاسك. المساعد بيقترح، والمدرب يقرر.</p>'+
+    '<div class="levelProgress" aria-label="تقدم الاستبيان"><i style="width:'+prog.pct+'%"></i></div>'+
+    '<p class="small">خلصت '+prog.done+' من '+prog.total+' سؤال ('+prog.pct+'٪) • المسودة بتتحفظ على موبايلك وانت بتكتب.</p>'+
+    (row&&row.status==='draft'?'<div class="okBox" style="margin-top:10px">عندك مسودة محفوظة عند المدرب من قبل، كمّل من مكان ما وقفت.</div>':'')+
+    (REAL.levelError?'<div class="errBox" style="margin-top:10px">مشكلة في تحميل/حفظ الأسئلة: '+esc(REAL.levelError)+' — إجاباتك لسه محفوظة على الموبايل.</div>':'')+
+    (REAL.levelMsg?'<div class="okBox" style="margin-top:10px">'+esc(REAL.levelMsg)+'</div>':'')+
+    '</section>'+
+    '<nav class="levelSteps" aria-label="خطوات الاستبيان">'+LEVEL_SECTIONS.map((s,i)=>
+      '<button type="button" class="levelStepBtn'+(i===REAL.levelStep?' on':'')+(!levelValidateSection(i,a)?' done':'')+
+      '" '+A('levelGoStep',i)+'>'+(i+1)+'. '+esc(s.title)+'</button>').join('')+'</nav>'+
+    '<section class="card"><h2>'+esc(sec.title)+'</h2><p class="sub" style="margin-bottom:14px">'+esc(sec.desc)+'</p>'+
+    '<div class="levelGrid">'+sec.fields.map(f=>levelFieldHtml(f,a)).join('')+'</div>'+
+    '<div class="noteBox" style="margin-top:14px">ما تجربش أقصى وزن أو اختبار بيوجعك عشان تجاوب. «ما جربتش» إجابة محترمة، والمدرب هيختبرك بأمان بعدين.</div>'+
+    '<div class="levelSticky"><div class="row">'+
+      (REAL.levelStep>0?'<button class="btn" '+A('levelPrev')+'>→ اللي قبلها</button>':'')+
+      '<button class="btn" '+(REAL.levelBusy?'disabled ':'')+A('levelSaveDraft')+'>احفظ مسودة عند المدرب</button>'+
+      (REAL.levelStep<LEVEL_SECTIONS.length-1
+        ?'<button class="btn pri" '+(REAL.levelBusy?'disabled ':'')+A('levelNext')+'>التالي ←</button>'
+        :'<button class="btn gold" '+(REAL.levelBusy?'disabled ':'')+A('levelSubmit')+'>'+(REAL.levelBusy?'جاري الإرسال…':'ابعت إجاباتي للمدرب ✓')+'</button>')+
+    '</div></div>'+
+    '<div class="row" style="margin-top:12px">'+
+      (waNum(coachWa())?waBtn(coachWa(),'أهلًا يا '+S.coachProfile.name+'، أنا '+String(t.name||'المتدرب').split(' ')[0]+'. أنا بجاوب أسئلة تحديد المستوى دلوقتي.','كلّم مدربك واتساب','sm'):'')+
+      '<button class="btn ghost sm" '+A('realLogout')+'>تسجيل خروج</button></div></section>';
+}
+function levelStatusCardHtml(t){
+  const row=t.levelAssessment || REAL.ownLevelAssessment;
+  if(!row) return '';
+  const sug=t.levelSuggestion || levelSuggestion(row.answers || {});
+  if(row.status==='submitted'){
+    return '<section class="card" style="border-color:rgba(251,191,36,.55)"><span class="tag y">وصلت للمدرب ✓</span>'+
+      '<h2 style="margin-top:10px">إجابات تحديد المستوى وصلت لمدربك</h2>'+
+      '<p class="sub">المساعد اقترح مبدئيًا: <b style="color:#fff">'+esc(row.suggested_level||sug.level)+'</b> بثقة '+sug.confidence+'٪، بس المستوى النهائي والجدول قرار مدربك بعد ما يراجع إجاباتك. لو افتكرت معلومة مهمة عدّل وابعت تاني.</p>'+
+      '<div class="row" style="margin-top:12px"><button class="btn" '+A('levelEdit')+'>عدّل إجاباتي</button>'+
+      (waNum(coachWa())?waBtn(coachWa(),'أهلًا يا '+S.coachProfile.name+'، أنا '+String(t.name||'المتدرب').split(' ')[0]+'. بعت إجابات تحديد المستوى في التطبيق ✓','قول لمدربك واتساب','sm'):'')+'</div></section>';
+  }
+  if(row.status==='reviewed'){
+    return '<section class="card" style="border-color:rgba(52,211,153,.55)"><span class="tag g">المدرب راجع إجاباتك ✓</span>'+
+      '<h2 style="margin-top:10px">مستواك النهائي عند مدربك: '+esc(row.final_level||t.level)+'</h2>'+
+      (row.coach_note?'<div class="okBox">'+esc(row.coach_note)+'</div>':'<p class="sub">المدرب هيبني جدولك على المستوى ده وإجاباتك، ويراجعه معاك بعد أول أسابيع.</p>')+
+      '<div class="row" style="margin-top:12px"><button class="btn" '+A('levelEdit')+'>حدّث إجاباتي</button></div></section>';
+  }
+  return '';
+}
+function levelAnswerValue(a,f){
+  const v=a[f[0]];
+  if(f[2]==='chips') return Array.isArray(v)&&v.length?v.join('، '):'—';
+  if(v===undefined||v===null||String(v).trim()==='') return 'ما جاوبش / ما جربش';
+  return String(v);
+}
+function levelCoachCardHtml(t){
+  const row=t.levelAssessment || REAL.levelByTrainee[t.id];
+  if(!row){
+    return '<section class="card" style="margin-top:14px"><h2>أسئلة تحديد المستوى</h2>'+
+      '<p class="sub">المتدرب لسه ما بعتش إجاباته. أول ما يدخل حسابه هيلاقي الأسئلة في وشه قبل البرنامج، وإجاباته هتوصلك هنا انت بس.</p>'+
+      (REAL.levelError?'<div class="errBox" style="margin-top:10px">'+esc(REAL.levelError)+'</div>':'')+'</section>';
+  }
+  const a=levelCleanAnswers(row.answers||{}), sug=levelSuggestion(a);
+  const finalDraft=REAL.levelFinalDraft[t.id] || {};
+  const finalLevel=finalDraft.level || row.final_level || row.suggested_level || sug.level;
+  const coachNote=finalDraft.note !== undefined ? finalDraft.note : (row.coach_note || '');
+  const statusTag=row.status==='submitted'?'<span class="tag y">إجابات تحديد المستوى وصلت — مستنية مراجعتك</span>'
+    :row.status==='reviewed'?'<span class="tag g">راجعتها وحددت المستوى ✓</span>'
+    :'<span class="tag c">مسودة — لسه ما بعتهاش نهائي</span>';
+  return '<section class="card" id="td-level" style="margin-top:14px;border-color:rgba(251,191,36,.45)">'+statusTag+
+    '<h2 style="margin-top:10px">إجابات تحديد مستوى '+esc(t.name)+'</h2>'+
+    '<p class="sub">المساعد بيقترح <b style="color:#fff">'+esc(sug.level)+'</b> (درجة '+sug.score+' من 3، ثقة '+sug.confidence+'٪). انت اللي تختار المستوى النهائي، وبعدها المساعد هيستخدم إجاباته ومستواك في السعرات والماكروز والوجبات والتقسيمة — من غير إرسال تلقائي.</p>'+
+    '<div class="grid two" style="margin-top:12px"><div class="levelAnswer"><span>مجالات المستوى</span><b>'+
+      sug.domains.map(d=>esc(d.name)+': '+esc(d.level)+' ('+d.score+')').join('<br>')+'</b></div>'+
+    '<div class="levelAnswer"><span>ليه الاقتراح ده؟</span><b>'+sug.reasons.map(esc).join('<br>')+'</b></div></div>'+
+    (sug.lifts.length?'<h3 style="margin-top:14px">القوة النسبية التقديرية</h3><div class="levelAnswerGrid">'+
+      sug.lifts.map(l=>'<div class="levelAnswer"><span>'+esc(l.label)+'</span><b>'+l.kg+' كجم × '+l.reps+' عدات<br>أقصى تقديري '+l.estimated1rm+' كجم = '+l.ratio+'× وزن جسمه • '+esc(l.level)+'</b></div>').join('')+'</div>':'')+
+    (sug.warnings.length?'<div class="noteBox" style="margin-top:12px"><b>تحذيرات تراجعها:</b><br>'+sug.warnings.map(esc).join('<br>')+'</div>':'')+
+    (sug.gaps.length?'<div class="okBox" style="margin-top:12px"><b>نواقص لسه محتاجة اختبار/متابعة:</b><br>'+sug.gaps.map(esc).join('<br>')+'</div>':'')+
+    LEVEL_SECTIONS.map(sec=>'<h3 style="margin-top:16px">'+esc(sec.title)+'</h3><div class="levelAnswerGrid">'+
+      sec.fields.map(f=>'<div class="levelAnswer"><span>'+esc(f[1])+'</span><b>'+esc(levelAnswerValue(a,f))+'</b></div>').join('')+'</div>').join('')+
+    '<div class="levelGrid" style="margin-top:16px"><div class="field"><label class="f">المستوى النهائي — قرارك انت</label>'+
+      '<select class="inp" '+ACh('levelFinalInput',t.id)+' aria-label="المستوى النهائي">'+
+      ['مبتدئ','متوسط','متقدم'].map(l=>'<option value="'+l+'"'+(finalLevel===l?' selected':'')+'>'+l+'</option>').join('')+'</select>'+
+      '<span class="levelHint">المقترح من المساعد: '+esc(sug.level)+' — تقدر تغيّره.</span></div>'+
+      '<div class="field"><label class="f">ملحوظة للمتدرب (اختياري)</label>'+
+      '<input class="inp" value="'+esc(coachNote)+'" '+AIn('levelCoachNote',t.id)+' placeholder="مثال: هنبدأ محافظ ونراجع بعد 3 أسابيع"></div></div>'+
+    '<div class="row" style="margin-top:12px"><button class="btn pri" '+(REAL.levelBusy?'disabled ':'')+A('levelSaveFinal',t.id)+'>اعتمد المستوى النهائي</button>'+
+    '<button class="btn gold" '+A('aiFor',t.id)+'>افتح المساعد بالإجابات دي</button></div>'+
+    '<p class="small" style="margin-top:10px">آخر تحديث: '+esc(row.updated_at?new Date(row.updated_at).toLocaleString('ar-EG'):'—')+
+    (row.submitted_at?' • اتبعتت: '+esc(new Date(row.submitted_at).toLocaleString('ar-EG')):'')+'</p></section>';
+}
+function levelAiSummaryHtml(t){
+  const row=t && (t.levelAssessment || REAL.levelByTrainee[t.id]);
+  if(!row || row.status==='draft') return '';
+  const sug=t.levelSuggestion || levelSuggestion(row.answers||{});
+  const final=row.final_level || '';
+  return '<section class="card" style="margin-bottom:14px;border-color:rgba(34,211,238,.45)"><span class="tag c">من إجابات تحديد المستوى</span>'+
+    '<h2 style="margin-top:10px">المساعد شغال بإجابات '+esc(t.name)+'</h2>'+
+    '<p class="sub">المستوى '+(final?'النهائي منك: <b style="color:#fff">'+esc(final)+'</b>':'المقترح لسه: <b style="color:#fff">'+esc(sug.level)+'</b> — اعتمده أو غيّره من ملف المتدرب')+
+    ' • ثقة الاقتراح '+sug.confidence+'٪. السعرات والماكروز والوجبات والتقسيمة تحت مبنية على هدفه وسنه وطوله ووزنه وأيامه وأدواته ونشاطه ونومه وأكله وحساسيته وميزانيته وإصاباته. راجع وعدّل قبل ما تعتمد أو تبعت أي حاجة.</p>'+
+    (sug.warnings.length?'<div class="noteBox" style="margin-top:10px"><b>تحذيرات:</b><br>'+sug.warnings.map(esc).join('<br>')+'</div>':'')+
+    (sug.gaps.length?'<p class="small" style="margin-top:10px">نواقص: '+sug.gaps.map(esc).join(' • ')+'</p>':'')+'</section>';
+}
+async function levelSaveBackend(status){
+  const a=levelCleanAnswers(levelEnsureDraft());
+  const sug=levelSuggestion(a);
+  const {data,error}=await REAL.sb.rpc('save_my_level_assessment',{
+    p_answers:a,p_status:status,p_suggested_level:sug.level,p_suggestion:sug
+  });
+  if(error) throw error;
+  const row=Array.isArray(data)?data[0]:data;
+  if(row){ REAL.ownLevelAssessment=row; REAL.levelByTrainee[row.trainee_id]=row; }
+  return row;
+}
+const levelActions={
+  levelInput(el,key){
+    const a=levelEnsureDraft(); a[key]=el.value; REAL.levelMsg=''; levelSaveLocal();
+  },
+  levelFlag(el,v){
+    const a=levelEnsureDraft();
+    a.flags=Array.isArray(a.flags)?a.flags:[];
+    if(v==='لا يوجد') a.flags=a.flags.includes(v)?[]:[v];
+    else{
+      a.flags=a.flags.filter(x=>x!=='لا يوجد');
+      a.flags=a.flags.includes(v)?a.flags.filter(x=>x!==v):a.flags.concat(v);
+    }
+    levelSaveLocal(); render();
+  },
+  levelGoStep(el,step){
+    const target=Number(step)||0, a=levelEnsureDraft();
+    if(target>REAL.levelStep){
+      const err=levelValidateSection(REAL.levelStep,a);
+      if(err){ toast(err); return; }
+    }
+    REAL.levelStep=target; levelSaveLocal(); render(); window.scrollTo(0,0);
+  },
+  levelPrev(){ REAL.levelStep=Math.max(0,REAL.levelStep-1); levelSaveLocal(); render(); window.scrollTo(0,0); },
+  async levelNext(){
+    const a=levelEnsureDraft(), err=levelValidateSection(REAL.levelStep,a);
+    if(err){ toast(err); return; }
+    REAL.levelBusy=true; REAL.levelMsg=''; render();
+    try{
+      await levelSaveBackend('draft');
+      REAL.levelStep=Math.min(LEVEL_SECTIONS.length-1,REAL.levelStep+1);
+      REAL.levelMsg='اتحفظت مسودتك عند المدرب ✓ كمّل براحتك.';
+      levelSaveLocal();
+    }catch(e){ REAL.levelError=errAr(e); toast('المسودة محفوظة على موبايلك، بس ما وصلتش للمدرب — اتأكد من النت وحاول تاني.'); }
+    REAL.levelBusy=false; render(); window.scrollTo(0,0);
+  },
+  async levelSaveDraft(){
+    levelSaveLocal(); REAL.levelBusy=true; REAL.levelMsg=''; render();
+    try{ await levelSaveBackend('draft'); REAL.levelMsg='اتحفظت المسودة عند المدرب ✓ تقدر تخرج وترجع تكمل.'; }
+    catch(e){ REAL.levelError=errAr(e); toast('المسودة محفوظة على موبايلك، بس ما وصلتش للمدرب — اتأكد من النت وحاول تاني.'); }
+    REAL.levelBusy=false; render();
+  },
+  async levelSubmit(){
+    const a=levelEnsureDraft(), check=levelValidateAll(a);
+    if(check.error){ REAL.levelStep=check.step; levelSaveLocal(); render(); toast(check.error); window.scrollTo(0,0); return; }
+    REAL.levelBusy=true; REAL.levelMsg=''; render();
+    try{
+      const row=await levelSaveBackend('submitted');
+      REAL.levelEditing=false; REAL.levelMsg='';
+      try{ localStorage.removeItem(levelDraftKey()); }catch(e){}
+      REAL.levelDraft=levelCleanAnswers(row?row.answers:a);
+      const self=trainees.find(x=>x.id===REAL.profile.id);
+      if(self&&row) levelApplyToTrainee(self,row);
+      toast('وصلت إجاباتك لمدربك ✓ هو اللي هيحدد مستواك النهائي ويعمل جدولك.');
+    }catch(e){
+      REAL.levelError=errAr(e); levelSaveLocal();
+      toast('إجاباتك محفوظة على موبايلك، بس الإرسال ما كملش — اتأكد من النت ودوس إرسال تاني.');
+    }
+    REAL.levelBusy=false; render(); window.scrollTo(0,0);
+  },
+  levelEdit(){
+    const row=REAL.ownLevelAssessment;
+    REAL.levelDraft=levelCleanAnswers(row?row.answers:levelEnsureDraft());
+    REAL.levelStep=0; REAL.levelEditing=true; REAL.levelMsg='عدّل اللي عايزه وابعت تاني، والمدرب هيراجع التحديث.';
+    levelSaveLocal(); render(); window.scrollTo(0,0);
+  },
+  levelFinalInput(el,id){
+    REAL.levelFinalDraft[id]=Object.assign({},REAL.levelFinalDraft[id],{level:el.value});
+  },
+  levelCoachNote(el,id){
+    REAL.levelFinalDraft[id]=Object.assign({},REAL.levelFinalDraft[id],{note:el.value});
+  },
+  async levelSaveFinal(el,id){
+    const t=trainees.find(x=>x.id===id);
+    const row=t&&(t.levelAssessment||REAL.levelByTrainee[id]);
+    if(!t||!row){ toast('إجابات المتدرب لسه ما وصلتش.'); return; }
+    const draft=REAL.levelFinalDraft[id]||{};
+    const level=draft.level||row.final_level||row.suggested_level||levelSuggestion(row.answers||{}).level;
+    const note=draft.note!==undefined?draft.note:(row.coach_note||'');
+    REAL.levelBusy=true; render();
+    try{
+      const {data,error}=await REAL.sb.rpc('set_trainee_final_level',{
+        p_trainee_id:id,p_final_level:level,p_coach_note:note
+      });
+      if(error) throw error;
+      const saved=Array.isArray(data)?data[0]:data;
+      if(saved){ REAL.levelByTrainee[id]=saved; levelApplyToTrainee(t,saved); }
+      toast('اعتمدت مستوى '+t.name+' النهائي: '+level+' ✓ المساعد هيستخدمه في اقتراحاته.');
+    }catch(e){ toast(errAr(e)); }
+    REAL.levelBusy=false; render();
+  }
+};
+const baseLevelTrainee=vTrainee;
+vTrainee=function(){
+  const t=trainees.find(x=>x.id===S.selTrainee)||trainees[0];
+  const own=S.mode==='trainee'&&REAL.profile&&t&&t.id===REAL.profile.id;
+  if(own&&!REAL.needsInvite){
+    const row=REAL.ownLevelAssessment;
+    if(REAL.levelEditing||!row||row.status==='draft') return levelQuestionnaireHtml(t);
+    return levelStatusCardHtml(t)+baseLevelTrainee();
+  }
+  return baseLevelTrainee();
+};
+const baseLevelDash=vDash;
+vDash=function(){
+  const pending=trainees.filter(t=>t.levelAssessment&&t.levelAssessment.status==='submitted');
+  const cards=pending.length?'<section class="card" style="margin-bottom:14px;border-color:rgba(251,191,36,.6)"><span class="tag y">جديد</span>'+
+    '<h2 style="margin-top:10px">إجابات تحديد المستوى وصلت</h2>'+
+    pending.map(t=>'<div class="row" style="margin-top:10px"><div style="flex:1;min-width:170px"><b>'+esc(t.name)+'</b><br><span class="small">المقترح: '+esc(t.levelAssessment.suggested_level||t.level)+' — راجع الإجابات وحدد المستوى النهائي بنفسك.</span></div>'+
+      '<button class="btn gold sm" '+A('openTDetail',t.id)+'>راجع إجابات '+esc(String(t.name||'المتدرب').split(' ')[0])+'</button></div>').join('')+'</section>':'';
+  return cards+baseLevelDash();
+};
+const baseLevelTDetail=vTDetail;
+vTDetail=function(){
+  const t=trainees.find(x=>x.id===S.detailTrainee)||trainees[0];
+  const base=baseLevelTDetail();
+  if(!t) return base;
+  const card=levelCoachCardHtml(t);
+  const marker='<section class="card accountSettings"';
+  return base.includes(marker)?base.replace(marker,card+marker):base+card;
+};
+const baseLevelAI=vAI;
+vAI=function(){
+  const base=baseLevelAI();
+  const t=trainees.find(x=>x.id===S.aiTrainee);
+  return t?levelAiSummaryHtml(t)+base:base;
+};
+const baseDashCoachAlerts=dashCoachAlerts;
+dashCoachAlerts=function(now){
+  const alerts=baseDashCoachAlerts(now);
+  trainees.filter(t=>t.levelAssessment&&t.levelAssessment.status==='submitted').forEach(t=>{
+    alerts.unshift({id:'level-'+t.id,kind:'level',severity:'warn',traineeId:t.id,traineeName:t.name,
+      title:'إجابات تحديد المستوى وصلت',detail:'راجع إجابات '+t.name+' وحدد مستواه النهائي، وبعدها افتح المساعد.',
+      actionLabel:'راجع الإجابات',action:'openTDetail',actionArg:t.id,at:t.levelAssessment.submitted_at||t.levelAssessment.updated_at});
+  });
+  return alerts;
+};
+const baseFollowupBadgeCount=followupBadgeCount;
+followupBadgeCount=function(){
+  return baseFollowupBadgeCount()+trainees.filter(t=>t.levelAssessment&&t.levelAssessment.status==='submitted').length;
+};
+const baseTraineeAlertInfo=traineeAlertInfo;
+traineeAlertInfo=function(id){
+  const info=baseTraineeAlertInfo(id);
+  const t=trainees.find(x=>x.id===id);
+  if(t&&t.levelAssessment&&t.levelAssessment.status==='submitted'){
+    info.count=(info.count||0)+1; info.irregular=true;
+    info.reasons=['إجابات تحديد المستوى وصلت ومستنية مراجعتك'].concat(info.reasons||[]);
+  }
+  return info;
+};
+
+Object.assign(ACTIONS, levelActions, {
   openCustomExercise: (el, id, returnTo) => openCustomExerciseForm(id || null, returnTo || 'lib'),
   customFile: (el, kind) => customFileChosen(kind, el),
   customRemoveMedia: (el, kind) => {
