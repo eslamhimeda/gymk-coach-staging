@@ -633,7 +633,7 @@ body.sheet-open .installBanner{display:none!important}
 <body>
 <aside class="rail" id="sideRail" aria-label="أقسام التطبيق"></aside>
 <div id="sidePanelWrap"></div>
-<div class="versionBadge" id="appVersionBadge"><span>نسخة 28-12 أسئلة تحديد المستوى</span><button type="button" id="appUpdateBtn">تحديث</button></div>
+<div class="versionBadge" id="appVersionBadge"><span>نسخة 30-12 تمرين وإحساس المتدرب</span><button type="button" id="appUpdateBtn">تحديث</button></div>
 <div class="wrap">
  <div class="pickerError" id="pickerError" role="alert" hidden><b>قائمة التمارين ما فتحتش</b><p id="pickerErrorText">حصلت مشكلة أثناء فتح المكتبة. دوس إعادة المحاولة، ولو ظهرت الرسالة دي تاني ابعت سكرين شوت وهي باينة.</p><button type="button" class="btn pri sm" onclick="return window.gymkRetryPicker(event)">إعادة المحاولة</button></div>
  <div class="pickerError" id="actionError" role="alert" hidden><b id="actionErrorTitle">الزرار ما كملش</b><p id="actionErrorText">حصلت مشكلة أثناء تنفيذ الزرار. ابعت سكرين شوت وهي باينة مع علامة النسخة فوق.</p><button type="button" class="btn pri sm" onclick="document.getElementById('actionError').hidden=true">تمام، فهمت</button></div>
@@ -924,7 +924,7 @@ let S={customExercises:[],customSetupNeeded:false,customLoadError:'',mode:'coach
  selTrainee:null,detailTrainee:null,assignSel:[],assignMsg:'أهلًا! ده برنامجك الجديد، ركّز على الشكل الصح وزوّد الوزن بالتدريج. أي وجع غير طبيعي كلمني على طول.',
  assignDate:new Date().toISOString().slice(0,10),assignWeeks:6,inviteCode:'',briefClient:null,
  traineeLogs:{}, /* {traineeId:{itemUid:{sets:[{w,r,done}],done:bool}}} */
- session:{rpe:7,note:'',pain:''},dayCompleted:{},checkins:0,
+ session:{rpe:7,fatigue:5,painLevel:0,painPlace:'',soreness:0,energy:'',mood:'',sleep:'',note:'',pain:''},traineeDayIdx:0,dayCompleted:{},checkins:0,
  railOpen:window.innerWidth>=900,railSection:null,
  /* تجربة الحسابات — كلها جوه الجلسة دي بس، مفيش حسابات حقيقية ولا كلمات سر بتتخزن */
  account:null,authView:'choose',authError:'',authCode:'',authInvite:null,
@@ -2021,7 +2021,8 @@ function vTrainee(){
   '<button class="btn" '+A('go','lib')+'>اتفرج على مكتبة التمارين</button></div></section>'+
   secHead(1,'تغذيتك','هتظهر هنا أول ما المدرب يعتمدها ويبعتها.','tr-food')+nutritionCard(t);
  }
- const day=t.program.days[0];
+ const dayIdx=Math.min(Math.max(0,Number(S.traineeDayIdx)||0),t.program.days.length-1);S.traineeDayIdx=dayIdx;
+ const day=t.program.days[dayIdx];
  const doneCount=day.items.filter(it=>tState(t.id,it).done).length;
  const pct=day.items.length?Math.round(doneCount/day.items.length*100):0;
  const weekNames=['السبت','الأحد','الاتنين','التلات','الأربع','الخميس','الجمعة'];
@@ -2043,6 +2044,7 @@ function vTrainee(){
  '<h3 style="margin:14px 0 4px">'+esc(day.name)+'</h3>'+
  '<div class="row"><span class="small" style="font-weight:800">أنجزت '+doneCount+' من '+day.items.length+' تمارين ('+pct+'٪)</span><span class="spacer"></span><span class="small">التزامك: '+t.adherence+'٪</span></div>'+
  '<div class="bar" style="margin-top:6px"><i style="width:'+pct+'%"></i></div>'+
+ '<h3 style="margin:16px 0 8px">اختار يوم تمرين النهارده</h3><div class="row">'+t.program.days.map((d,i)=>'<button class="chip'+(i===dayIdx?' on':'')+'" '+A('traineeDay',i)+'>'+esc(d.name)+'</button>').join('')+'</div>'+
  '<h3 style="margin:16px 0 8px">أسبوعك</h3><div class="week">'+weekNames.map((w,i)=>{
    const train=t.trainDays.includes(i),done=t.weekDone[i];
    return '<div class="'+(done?'doneW':train?'train':'')+'">'+w+'<br>'+(done?'✓ خلص':train?'تمرين':'راحة')+'</div>'}).join('')+'</div></section>'+
@@ -2052,17 +2054,32 @@ function vTrainee(){
  nutritionCard(t)+
  secHead(4,'تمارين النهارده','سجل الوزن والعدات لكل مجموعة وعلّم عليها أول بأول.','tr-ex')+
  '<div class="grid">'+day.items.map((it,i)=>traineeItem(t,it,i)).join('')+'</div>'+
- secHead(5,'إنهاء اليوم','قول للمدرب صعوبة الجلسة وأي ملحوظة أو ألم.','tr-finish')+
+ secHead(5,'إنهاء اليوم','قول للمدرب اتمرنت إيه وحسيت بإيه: المجهود والتعب والألم والطاقة.','tr-finish')+
  '<section class="card"><h2>خلصت التمرين؟ قولي حسيت بإيه</h2>'+
- '<label class="f">صعوبة الجلسة كلها (RPE من 1 لـ 10): <b id="rpeVal" style="color:#fff">'+S.session.rpe+'</b></label>'+
- '<input type="range" min="1" max="10" value="'+S.session.rpe+'" style="width:100%;min-height:40px;accent-color:#8b5cf6" '+AIn('sessionRpe')+' aria-label="صعوبة الجلسة">'+
- '<label class="f">ملحوظة للمدرب</label><textarea class="inp" rows="2" placeholder="مثال: آخر مجموعة كانت تقيلة بس تمام" '+ACh('sessionNote')+'>'+esc(S.session.note)+'</textarea>'+
- '<label class="f" style="margin-top:10px">في أي ألم؟ فين وشدته كام من 10؟</label>'+
- '<input class="inp" placeholder="مثال: ركبة يمين 2/10 — أو سيبها فاضية لو تمام" value="'+esc(S.session.pain)+'" '+ACh('sessionPain')+'>'+
+ '<p class="sub">التمارين والمجموعات والعدات والأوزان اللي سجلتها فوق هتتبعت مع إحساسك للمدرب. كل الخانات سريعة وتقدر تعدلها وتبعت تحديث.</p>'+
+ '<div class="grid two">'+
+ '<div class="field"><label class="f">المجهود RPE (1 لـ 10): <b id="rpeVal" style="color:#fff">'+S.session.rpe+'</b></label>'+
+ '<input type="range" min="1" max="10" value="'+S.session.rpe+'" style="width:100%;min-height:44px;accent-color:#8b5cf6" '+AIn('sessionRpe')+' aria-label="المجهود RPE"></div>'+
+ '<div class="field"><label class="f">التعب العام (1 لـ 10): <b id="fatigueVal" style="color:#fff">'+S.session.fatigue+'</b></label>'+
+ '<input type="range" min="1" max="10" value="'+S.session.fatigue+'" style="width:100%;min-height:44px;accent-color:#8b5cf6" '+AIn('sessionRange','fatigue','fatigueVal')+' aria-label="التعب العام"></div>'+
+ '<div class="field"><label class="f">شدة الألم (0 لـ 10): <b id="painLevelVal" style="color:#fff">'+S.session.painLevel+'</b></label>'+
+ '<input type="range" min="0" max="10" value="'+S.session.painLevel+'" style="width:100%;min-height:44px;accent-color:#f87171" '+AIn('sessionRange','painLevel','painLevelVal')+' aria-label="شدة الألم"></div>'+
+ '<div class="field"><label class="f">مكان الألم (لو فيه)</label>'+
+ '<input class="inp" placeholder="مثال: ركبة يمين / كتف شمال" value="'+esc(S.session.painPlace)+'" '+ACh('sessionField','painPlace')+'></div>'+
+ '<div class="field"><label class="f">وجع العضلات (0 لـ 10): <b id="sorenessVal" style="color:#fff">'+S.session.soreness+'</b></label>'+
+ '<input type="range" min="0" max="10" value="'+S.session.soreness+'" style="width:100%;min-height:44px;accent-color:#fbbf24" '+AIn('sessionRange','soreness','sorenessVal')+' aria-label="وجع العضلات"></div>'+
+ '<div class="field"><label class="f">طاقتك دلوقتي</label><select class="inp" '+ACh('sessionField','energy')+'>'+
+ ['','عالية','كويسة','متوسطة','قليلة','مفيش طاقة'].map(x=>'<option value="'+x+'"'+(S.session.energy===x?' selected':'')+'>'+(x||'اختار (اختياري)')+'</option>').join('')+'</select></div>'+
+ '<div class="field"><label class="f">مزاجك</label><select class="inp" '+ACh('sessionField','mood')+'>'+
+ ['','مبسوط','عادي','متضايق','قلقان'].map(x=>'<option value="'+x+'"'+(S.session.mood===x?' selected':'')+'>'+(x||'اختار (اختياري)')+'</option>').join('')+'</select></div>'+
+ '<div class="field"><label class="f">نومك امبارح</label><select class="inp" '+ACh('sessionField','sleep')+'>'+
+ ['','نمت كويس','نوم متوسط','نمت وحش','ما نمتش كفاية'].map(x=>'<option value="'+x+'"'+(S.session.sleep===x?' selected':'')+'>'+(x||'اختار (اختياري)')+'</option>').join('')+'</select></div>'+
+ '</div>'+
+ '<label class="f">ملحوظة حرة للمدرب</label><textarea class="inp" rows="2" placeholder="مثال: آخر مجموعة كانت تقيلة بس تمام" '+ACh('sessionNote')+'>'+esc(S.session.note)+'</textarea>'+
  '<button class="btn pri" style="width:100%;margin-top:14px;padding:15px;font-size:15px" '+A('completeDay',t.id)+'>'+(S.dayCompleted[t.id]?'ابعت تحديث تاني للمدرب':'إنهاء اليوم وإرسال للمدرب ✓')+'</button>'+
  (isOwn&&waNum(coachWa())?'<div style="margin-top:10px">'+waBtn(coachWa(),
-   'أهلًا يا '+S.coachProfile.name+'، أنا '+String(t.name||'المتدرب').split(' ')[0]+'. خلصت تمرين النهارده ('+esc(day.name)+') — صعوبة الجلسة RPE '+S.session.rpe+'/10.'+
-   (S.session.note?' ملحوظتي: '+S.session.note:'')+(S.session.pain?' في ألم: '+S.session.pain:' مفيش ألم الحمد لله.'),
+   'أهلًا يا '+S.coachProfile.name+'، أنا '+String(t.name||'المتدرب').split(' ')[0]+'. خلصت تمرين النهارده ('+esc(day.name)+') — المجهود RPE '+S.session.rpe+'/10، التعب '+S.session.fatigue+'/10.'+
+   (S.session.painLevel?' في ألم '+(S.session.painPlace||'')+' '+S.session.painLevel+'/10.':' مفيش ألم.')+(S.session.note?' ملحوظتي: '+S.session.note:''),
    'ابعت ملخص اليوم للكابتن واتساب','')+'</div>':'')+
  '</section>';
 }
@@ -2135,17 +2152,19 @@ function toggleExerciseDone(tid,uid){const{t,it,day,index}=findItem(tid,uid);con
  if(st.done)exerciseDoneToast(t,it,day,advanceToNextExercise(t,day,index));
  else toast('رجّعنا التمرين غير مكتمل')}
 function completeDay(tid){
- const t=trainees.find(x=>x.id===tid),day=t.program.days[0];
+ const t=trainees.find(x=>x.id===tid),day=t.program.days[Math.min(Math.max(0,Number(S.traineeDayIdx)||0),t.program.days.length-1)];
  day.items.forEach(it=>{const st=tState(tid,it);st.done=true;st.sets.forEach(s=>s.done=true)});
  if(!S.dayCompleted[tid]){t.adherence=Math.min(100,t.adherence+2);S.checkins=Math.min(trainees.length,S.checkins+1);
   const idx=t.trainDays.find(i=>!t.weekDone[i]);if(idx!==undefined)t.weekDone[idx]=1}
  S.dayCompleted[tid]=true;S.journey.logged=true;t.last='النهارده — '+day.name;
- const parts=['أكمل '+day.name+' — RPE '+S.session.rpe];
+ const parts=['أكمل '+day.name+' — مجهود RPE '+S.session.rpe+'/10','تعب '+S.session.fatigue+'/10'];
+ if(S.session.painLevel)parts.push('ألم '+(S.session.painPlace||'غير محدد')+' '+S.session.painLevel+'/10');
+ if(S.session.soreness)parts.push('وجع عضلات '+S.session.soreness+'/10');
+ if(S.session.energy)parts.push('طاقة: '+S.session.energy);
  if(S.session.note)parts.push('ملحوظته: '+S.session.note);
- if(S.session.pain)parts.push('ألم: '+S.session.pain);
  t.logs.unshift({d:'النهارده',txt:parts.join(' • ')});
- if(S.session.note||S.session.pain)t.feedback.unshift((S.session.pain?'ألم: '+S.session.pain+' — ':'')+(S.session.note||''));
- S.session={rpe:7,note:'',pain:''};renderKeepingPlace();
+ if(S.session.note||S.session.painLevel)t.feedback.unshift((S.session.painLevel?'ألم '+(S.session.painPlace||'')+' '+S.session.painLevel+'/10 — ':'')+(S.session.note||''));
+ renderKeepingPlace();
  toast('وصل للمدرب ✓ التزام '+t.name+' بقى '+t.adherence+'٪');
 }
 /* ===== متابعة المتدرب عند المدرب ===== */
@@ -2883,6 +2902,9 @@ const ACTIONS={
  assignMsg:el=>{S.assignMsg=el.value;refreshAssignBrief()},
  selTrainee:(el,id)=>{S.selTrainee=id;render()},
  sessionRpe:el=>{S.session.rpe=+el.value;const v=document.getElementById('rpeVal');if(v)v.textContent=el.value},
+ sessionRange:(el,k,id)=>{S.session[k]=+el.value;const v=document.getElementById(id);if(v)v.textContent=el.value},
+ traineeDay:(el,i)=>{S.traineeDayIdx=Number(i)||0;render()},
+ sessionField:(el,k)=>{S.session[k]=el.value},
  sessionNote:el=>{S.session.note=el.value},
  sessionPain:el=>{S.session.pain=el.value},
  completeDay:(el,id)=>completeDay(id),
@@ -3064,7 +3086,7 @@ render();
   function reloadForUpdate(){
     try {
       var url = new URL(window.location.href);
-      url.searchParams.set('v','20261228-level-assessment1');
+      url.searchParams.set('v','20261230-workout-feel1');
       window.location.replace(url.toString());
     } catch(e){ window.location.reload(); }
   }
@@ -3096,7 +3118,7 @@ render();
     navigator.serviceWorker.addEventListener('message', function(event){
       if(event.data && event.data.type === 'GYMK_SW_UPDATED') reloadOnceForNewWorker();
     });
-    navigator.serviceWorker.register('sw.js?v=20261228-level-assessment1', { scope: './', updateViaCache: 'none' }).then(function(registration){
+    navigator.serviceWorker.register('sw.js?v=20261230-workout-feel1', { scope: './', updateViaCache: 'none' }).then(function(registration){
       swRegistration = registration;
       function activateWaiting(){
         if(registration.waiting){
@@ -3127,8 +3149,8 @@ render();
   }
 })();
 </script>
-<script src="config.js?v=20261228-level-assessment1"></script>
+<script src="config.js?v=20261230-workout-feel1"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="real.js?v=20261228-level-assessment1"></script>
+<script src="real.js?v=20261230-workout-feel1"></script>
 </body>
 </html>

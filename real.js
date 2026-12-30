@@ -1371,7 +1371,16 @@ function hydrateTodayLogs(tid, logs){
   const today = new Date().toISOString().slice(0, 10);
   S.traineeLogs[tid] = S.traineeLogs[tid] || {};
   (logs || []).filter(l => l.log_date === today).forEach(l => {
-    if(l.exercise_key.indexOf('__day__') === 0){ if(l.completed) S.dayCompleted[tid] = true; return; }
+    if(l.exercise_key.indexOf('__day__') === 0){
+      if(l.completed) S.dayCompleted[tid] = true;
+      const f = Array.isArray(l.sets) && l.sets[0] && typeof l.sets[0] === 'object' ? l.sets[0] : null;
+      if(f && REAL.profile && tid === REAL.profile.id){
+        S.session = Object.assign({rpe:7, fatigue:5, painLevel:0, painPlace:'', soreness:0,
+          energy:'', mood:'', sleep:'', note:'', pain:''}, f);
+        if(S.session.pain && !S.session.painPlace) S.session.painPlace = S.session.pain;
+      }
+      return;
+    }
     const uid = l.exercise_key.split('|').slice(1).join('|');
     if(uid) S.traineeLogs[tid][uid] = {done: !!l.completed, sets: Array.isArray(l.sets) ? l.sets : []};
   });
@@ -1747,7 +1756,7 @@ toggleExerciseDone = function(tid, uid){ _toggleExerciseDone(tid, uid); const f 
 completeDay = async function(tid){
   const session = clone(S.session);
   const t = trainees.find(x => x.id === tid);
-  const day = t && t.program.days[0];
+  const day = t && t.program.days[Math.min(Math.max(0, Number(S.traineeDayIdx) || 0), t.program.days.length - 1)];
   _completeDay(tid);
   if(!REAL.profile || REAL.profile.role !== 'trainee' || tid !== REAL.profile.id || !day) return;
   day.items.forEach(it => persistLog(tid, it, day));
@@ -1757,7 +1766,13 @@ completeDay = async function(tid){
       trainee_id: tid, coach_id: REAL.coach.id, programme_id: programmeId,
       log_date: new Date().toISOString().slice(0, 10), day_key: day.name,
       exercise_key: '__day__|' + day.name, exercise_name: 'إنهاء اليوم — ' + day.name,
-      sets: [{rpe: session.rpe, note: session.note, pain: session.pain}], completed: true
+      sets: [{rpe: Number(session.rpe) || null, fatigue: Number(session.fatigue) || null,
+        painLevel: Number(session.painLevel) || 0, painPlace: String(session.painPlace || ''),
+        soreness: Number(session.soreness) || 0, energy: String(session.energy || ''),
+        mood: String(session.mood || ''), sleep: String(session.sleep || ''),
+        note: String(session.note || ''),
+        pain: Number(session.painLevel) ? ((session.painPlace || 'ألم') + ' ' + session.painLevel + '/10') : ''}],
+      completed: true
     }, {onConflict: 'trainee_id,programme_id,log_date,exercise_key'});
     if(error) toast('إنهاء اليوم ما وصلش للمدرب — ' + errAr(error));
     else toast('وصل للمدرب ✓ تسجيلك محفوظ وهيشوفه في ملفك عنده');
@@ -2725,6 +2740,110 @@ function dashDaysAgo(value, now){
   return Math.round((b - a) / 864e5);
 }
 function dashIsDayLog(log){ return String((log && log.exercise_key) || '').indexOf('__day__') === 0; }
+function workoutFeedback(log){
+  const f = log && Array.isArray(log.sets) && log.sets[0] && typeof log.sets[0] === 'object' ? log.sets[0] : {};
+  let painLevel = Number(f.painLevel);
+  if(!Number.isFinite(painLevel)){
+    const m = String(f.pain || '').match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
+    painLevel = m ? Number(m[1]) : (f.pain ? 1 : 0);
+  }
+  const num = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
+  return {
+    rpe:num(f.rpe), fatigue:num(f.fatigue), painLevel:Math.max(0, Math.min(10, painLevel || 0)),
+    painPlace:String(f.painPlace || (painLevel && f.pain ? f.pain : '') || ''),
+    soreness:Math.max(0, Math.min(10, Number(f.soreness) || 0)),
+    energy:String(f.energy || ''), mood:String(f.mood || ''), sleep:String(f.sleep || ''),
+    note:String(f.note || ''), has:!!log
+  };
+}
+function workoutFeedbackSevere(f){
+  return !!f && (Number(f.painLevel) >= 7 || Number(f.fatigue) >= 9 ||
+    (Number(f.rpe) >= 10 && Number(f.fatigue) >= 8));
+}
+function workoutSessionsFor(trainee){
+  const groups = {};
+  dashLogsFor(trainee).forEach(l => {
+    if(!l || !l.log_date) return;
+    const dayName = l.day_key || (dashIsDayLog(l)
+      ? String(l.exercise_key || '').replace(/^__day__\|/, '') : '');
+    const key = [l.programme_id || '', l.log_date, dayName || ''].join('|');
+    if(!groups[key]) groups[key] = {key, date:l.log_date, dayName:dayName || 'تمرين',
+      exercises:[], feedback:null, completed:false, updatedAt:l.updated_at || l.created_at || ''};
+    const g = groups[key];
+    if((l.updated_at || l.created_at || '') > g.updatedAt) g.updatedAt = l.updated_at || l.created_at || '';
+    if(dashIsDayLog(l)){ g.feedback = workoutFeedback(l); g.completed = !!l.completed; }
+    else g.exercises.push(l);
+  });
+  return Object.values(groups).map(g => {
+    g.exercises.sort((a,b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) ||
+      String(a.exercise_name || '').localeCompare(String(b.exercise_name || ''), 'ar'));
+    g.doneExercises = g.exercises.filter(l => l.completed).length;
+    g.doneSets = g.exercises.reduce((n,l) => n + (Array.isArray(l.sets)
+      ? l.sets.filter(x => x && (x.done || x.w || x.r)).length : 0), 0);
+    return g;
+  }).sort((a,b) => String(b.date).localeCompare(String(a.date)) ||
+    String(b.updatedAt).localeCompare(String(a.updatedAt)));
+}
+function latestWorkoutSession(trainee){ return workoutSessionsFor(trainee)[0] || null; }
+function workoutSevereCount(){
+  return (trainees || []).filter(t => {
+    const latest = latestWorkoutSession(t);
+    return latest && workoutFeedbackSevere(latest.feedback);
+  }).length;
+}
+function workoutSetText(sets){
+  const rows = (Array.isArray(sets) ? sets : []).filter(x => x && (x.done || x.w || x.r));
+  if(!rows.length) return 'لسه ما سجلش مجموعات';
+  return rows.map((x,i) => 'م' + (i + 1) + ': ' + (x.w ? x.w + ' كجم' : 'وزن الجسم/غير مسجل') +
+    ' × ' + (x.r || '—') + (x.done ? ' ✓' : '')).join(' • ');
+}
+function workoutFeedbackHtml(f){
+  if(!f || !f.has) return '<p class="small" style="margin:8px 0 0">لسه ما بعتش إحساسه بعد التمرينة دي.</p>';
+  const bits = [];
+  if(f.rpe) bits.push('المجهود RPE ' + f.rpe + '/10');
+  if(f.fatigue) bits.push('التعب ' + f.fatigue + '/10');
+  bits.push(f.painLevel ? 'ألم ' + (f.painPlace || 'غير محدد المكان') + ' ' + f.painLevel + '/10' : 'مفيش ألم');
+  if(f.soreness) bits.push('وجع عضلات ' + f.soreness + '/10');
+  if(f.energy) bits.push('طاقة: ' + f.energy);
+  if(f.mood) bits.push('مزاج: ' + f.mood);
+  if(f.sleep) bits.push('نوم: ' + f.sleep);
+  return '<div class="' + (workoutFeedbackSevere(f) ? 'errBox' : 'okBox') + '" style="margin-top:10px">' +
+    '<b>حس بإيه؟</b> ' + esc(bits.join(' • ')) +
+    (f.note ? '<br><b>ملحوظته:</b> ' + esc(f.note) : '') +
+    (workoutFeedbackSevere(f) ? '<br><b>تنبيه:</b> ألم عالي أو تعب شديد — راجع الحمل وكلمه قبل التمرينة الجاية.' : '') +
+    '</div>';
+}
+function workoutSessionHtml(t, session, compact){
+  if(!session) return '<section class="card"><h3 style="margin-top:0">آخر تمرينة</h3>' +
+    '<p class="sub" style="margin:0">لسه مفيش تمرينة مسجلة من ' + esc(t && t.name || 'المتدرب') + '.</p></section>';
+  const severe = workoutFeedbackSevere(session.feedback);
+  const ex = session.exercises.length ? session.exercises.map(l =>
+    '<div class="kv" style="align-items:flex-start"><span>' + (l.completed ? '✓ ' : '• ') +
+    esc(l.exercise_name || 'تمرين') + '</span><b style="text-align:left;max-width:68%">' +
+    esc(workoutSetText(l.sets)) + '</b></div>').join('')
+    : '<p class="small">بعت إحساسه، لكن لسه مفيش تمارين/مجموعات مسجلة في اليوم ده.</p>';
+  return '<section class="card" style="margin-bottom:12px' + (severe ? ';border-color:rgba(248,113,113,.75)' : '') + '">' +
+    '<div class="row"><div style="flex:1;min-width:170px"><h3 style="margin:0">' +
+    (compact ? 'آخر تمرينة — ' : '') + esc(t && t.name || 'المتدرب') + '</h3>' +
+    '<span class="small">' + esc(fmtDay(session.date)) + ' • ' + esc(session.dayName) + ' • ' +
+    session.doneExercises + '/' + session.exercises.length + ' تمرين مكتمل • ' + session.doneSets + ' مجموعة مسجلة</span></div>' +
+    (severe ? '<span class="tag" style="background:rgba(220,38,38,.25);color:#fecaca">ألم/تعب عالي</span>'
+      : session.completed ? '<span class="tag g">اليوم مكتمل ✓</span>' : '<span class="tag y">لسه ما قفلش اليوم</span>') +
+    '</div>' + ex + workoutFeedbackHtml(session.feedback) + '</section>';
+}
+function coachLatestWorkoutsHtml(){
+  if(!(trainees || []).length)
+    return '<section class="card"><p class="sub" style="margin:0">لسه مفيش متدربين مرتبطين بيك، فمفيش تمرينات أو إحساس يظهر هنا.</p></section>';
+  return '<div class="grid two">' + trainees.map(t => workoutSessionHtml(t, latestWorkoutSession(t), true)).join('') + '</div>';
+}
+function workoutHistoryHtml(t, limit){
+  const sessions = workoutSessionsFor(t).slice(0, limit || 10);
+  return secHead(3, 'اتمرن إيه وحس بإيه', 'آخر تمرينات ' + esc(t && t.name || 'المتدرب') +
+    ' بالتمارين والمجموعات والأوزان والعدات وإحساسه بعد كل تمرينة.', 'td-workouts') +
+    (sessions.length ? sessions.map(s => workoutSessionHtml(t, s, false)).join('')
+      : '<section class="card"><p class="sub" style="margin:0">لسه مفيش تمرينات مسجلة. أول ما يسجل مجموعاته ويقفل اليوم، هتظهر هنا.</p></section>');
+}
+
 function dashLogsFor(trainee){
   if(trainee && Array.isArray(trainee.rawLogs)) return trainee.rawLogs;
   const id = trainee && trainee.id;
@@ -2894,6 +3013,16 @@ function dashCoachAlerts(now){
             ? 'الحساب مقفول مؤقتًا والأيام المتبقية محفوظة لحد ما تفعّل الاشتراك.'
             : 'ينتهي في ' + fmtSubDate(subState.endsOn) + ' — فاضل ' + subState.remaining + ' يوم شامل النهارده.',
         action:'subscriptions', label:'راجع الاشتراك'});
+    const latestWorkout = latestWorkoutSession(t);
+    if(latestWorkout && workoutFeedbackSevere(latestWorkout.feedback)){
+      const f = latestWorkout.feedback;
+      alerts.push({kind:'workout-feel', urgent:true, trainee:t,
+        title:t.name + ' بعت ألم/تعب عالي بعد آخر تمرينة',
+        text:fmtDay(latestWorkout.date) + ' • ' + latestWorkout.dayName + ' — مجهود ' +
+          (f.rpe || '—') + '/10، تعب ' + (f.fatigue || '—') + '/10، ألم ' +
+          (f.painPlace || 'غير محدد') + ' ' + f.painLevel + '/10. راجع الحمل وكلمه قبل التمرينة الجاية.',
+        action:'detail', label:'شوف تمرينته وإحساسه'});
+    }
     if(dashWeightStalled(checkins, now))
       alerts.push({kind:'weight', urgent:false, trainee:t, title:'وزن ' + t.name + ' شبه ثابت',
         text:'آخر قياسات الوزن على مدى أسبوعين أو أكتر اتحركت أقل من 0.3 كجم — راجع الالتزام قبل تعديل السعرات.',
@@ -3091,20 +3220,25 @@ function dashPipelineHtml(metrics){
   }).join('') + '</div></div>';
 }
 function dashAlertsHtml(alerts){
-  if(!alerts.length)
+  const rows = (alerts || []).map(a => {
+    const trainee = a && (a.trainee || (trainees || []).find(t => t.id === (a.traineeId || a.actionArg)));
+    return Object.assign({}, a, {trainee});
+  }).filter(a => a && a.trainee && a.trainee.id);
+  if(!rows.length)
     return '<section class="card"><div class="alertList"><div class="alertItem ok"><span class="alertIco">✓</span>' +
       '<div class="alertBody"><b>مفيش متابعات مستحقة دلوقتي</b><p>كل المتدربين عندهم برنامج أو تسجيل/check-in قريب حسب البيانات المحملة.</p></div></div></div></section>';
-  return '<section class="card"><div class="alertList">' + alerts.slice(0, 12).map(a => {
+  return '<section class="card"><div class="alertList">' + rows.slice(0, 12).map(a => {
+    const urgent = !!(a.urgent || a.severity === 'urgent' || a.severity === 'bad');
     const action = a.action === 'build' ? A('buildFor', a.trainee.id)
       : a.action === 'ai' ? A('aiFor', a.trainee.id)
       : a.action === 'dash-devices' ? A('railGo', 'dash', 'dash-devices')
       : a.action === 'subscriptions' ? A('railGo', 'followup', 'dash-subscriptions')
       : A('openTDetail', a.trainee.id);
-    return '<div class="alertItem' + (a.urgent ? ' urgent' : '') + '"><span class="alertIco">' + (a.urgent ? '!' : '•') + '</span>' +
-      '<div class="alertBody"><b>' + esc(a.title) + '</b><p>' + esc(a.text) + '</p></div>' +
-      '<button class="btn sm ' + (a.urgent ? 'gold' : '') + '" ' + action + '>' + esc(a.label) + '</button></div>';
+    return '<div class="alertItem' + (urgent ? ' urgent' : '') + '"><span class="alertIco">' + (urgent ? '!' : '•') + '</span>' +
+      '<div class="alertBody"><b>' + esc(a.title || 'متابعة') + '</b><p>' + esc(a.text || a.detail || '') + '</p></div>' +
+      '<button class="btn sm ' + (urgent ? 'gold' : '') + '" ' + action + '>' + esc(a.label || a.actionLabel || 'افتح المتابعة') + '</button></div>';
   }).join('') + '</div>' +
-    (alerts.length > 12 ? '<p class="small" style="margin:10px 0 0">وفي ' + (alerts.length - 12) + ' متابعة تانية في كروت المتدربين تحت.</p>' : '') +
+    (rows.length > 12 ? '<p class="small" style="margin:10px 0 0">وفي ' + (rows.length - 12) + ' متابعة تانية في كروت المتدربين تحت.</p>' : '') +
     '</section>';
 }
 function dashCoachDashboardHtml(){
@@ -3142,6 +3276,8 @@ function dashCoachDashboardHtml(){
     dashPipelineHtml(metrics) +
     secHead(2, 'تنبيهات المتابعة', 'اللي محتاج قرار أو مكالمة منك، مرتب العاجل الأول.', 'dash-alerts') +
     dashAlertsHtml(metrics.alerts) +
+    secHead(3, 'آخر تمرينة وحس بإيه', 'كل متدرب مرتبط بيك: اتمرن إيه، مجموعاته وأوزانه وعداته، ومجهوده وتعبه وألمه وملحوظته.', 'dash-workouts') +
+    coachLatestWorkoutsHtml() +
     coachSubscriptionsHtml() +
     secHead(4, 'الشارتات', 'من تسجيلات التمرين والـcheck-ins الحقيقية المحملة لحسابك.', 'dash-charts') +
     '<div class="chartGrid">' +
@@ -3514,11 +3650,11 @@ function followupBadgeCount(){
       .filter(c => subInfo(currentSubscription('coach', c.id)).urgent).length;
     const metrics = dashCoachMetrics();
     return counts.pendingCoaches + counts.pendingDevices + coachSubAlerts +
-      metrics.irregularTrainees + metrics.subscriptionAlerts;
+      metrics.irregularTrainees + metrics.subscriptionAlerts + workoutSevereCount();
   }
   if(isCoachLikeProfile(REAL.profile)){
     const metrics = dashCoachMetrics();
-    return metrics.irregularTrainees + metrics.subscriptionAlerts +
+    return metrics.irregularTrainees + metrics.subscriptionAlerts + workoutSevereCount() +
       (REAL.pendingDevices || []).length;
   }
   const t = trainees[0];
@@ -3531,8 +3667,11 @@ function traineeAlertInfo(id){
   if(!t) return null;
   const irregularity = dashIrregularity(t);
   const info = subInfo(currentSubscription('trainee', id));
-  return {irregularity, subscription:info,
-    count:(irregularity.irregular ? 1 : 0) + (info.urgent ? 1 : 0)};
+  const latest = latestWorkoutSession(t);
+  const severe = !!(latest && workoutFeedbackSevere(latest.feedback));
+  if(severe) irregularity.reasons = ['ألم/تعب عالي بعد آخر تمرينة'].concat(irregularity.reasons || []);
+  return {irregularity, subscription:info, workoutSevere:severe,
+    count:(irregularity.irregular ? 1 : 0) + (info.urgent ? 1 : 0) + (severe ? 1 : 0)};
 }
 function dashFollowupEntryHtml(kind, trainee){
   let title = 'قسم المتابعة', text = '', tag = '';
@@ -4601,7 +4740,7 @@ vTDetail=function(){
   const t=trainees.find(x=>x.id===S.detailTrainee)||trainees[0];
   const base=baseLevelTDetail();
   if(!t) return base;
-  const card=levelCoachCardHtml(t);
+  const card=levelCoachCardHtml(t)+workoutHistoryHtml(t,10);
   const marker='<section class="card accountSettings"';
   return base.includes(marker)?base.replace(marker,card+marker):base+card;
 };
@@ -4615,9 +4754,12 @@ const baseDashCoachAlerts=dashCoachAlerts;
 dashCoachAlerts=function(now){
   const alerts=baseDashCoachAlerts(now);
   trainees.filter(t=>t.levelAssessment&&t.levelAssessment.status==='submitted').forEach(t=>{
-    alerts.unshift({id:'level-'+t.id,kind:'level',severity:'warn',traineeId:t.id,traineeName:t.name,
-      title:'إجابات تحديد المستوى وصلت',detail:'راجع إجابات '+t.name+' وحدد مستواه النهائي، وبعدها افتح المساعد.',
-      actionLabel:'راجع الإجابات',action:'openTDetail',actionArg:t.id,at:t.levelAssessment.submitted_at||t.levelAssessment.updated_at});
+    alerts.unshift({id:'level-'+t.id,kind:'level',urgent:false,trainee:t,traineeId:t.id,traineeName:t.name,
+      title:'إجابات تحديد المستوى وصلت من '+t.name,
+      text:'راجع إجابات '+t.name+' وحدد مستواه النهائي، وبعدها افتح المساعد.',
+      detail:'راجع إجابات '+t.name+' وحدد مستواه النهائي، وبعدها افتح المساعد.',
+      label:'راجع الإجابات',actionLabel:'راجع الإجابات',action:'detail',actionArg:t.id,
+      at:t.levelAssessment.submitted_at||t.levelAssessment.updated_at});
   });
   return alerts;
 };
@@ -4629,11 +4771,29 @@ const baseTraineeAlertInfo=traineeAlertInfo;
 traineeAlertInfo=function(id){
   const info=baseTraineeAlertInfo(id);
   const t=trainees.find(x=>x.id===id);
-  if(t&&t.levelAssessment&&t.levelAssessment.status==='submitted'){
-    info.count=(info.count||0)+1; info.irregular=true;
-    info.reasons=['إجابات تحديد المستوى وصلت ومستنية مراجعتك'].concat(info.reasons||[]);
+  if(t&&t.levelAssessment&&t.levelAssessment.status==='submitted'&&info){
+    info.count=(info.count||0)+1;
+    if(!info.irregularity) info.irregularity={irregular:false,reasons:[]};
+    info.irregularity.reasons=['إجابات تحديد المستوى وصلت ومستنية مراجعتك']
+      .concat(info.irregularity.reasons||[]);
   }
   return info;
+};
+
+const baseWorkoutTCard = tCard;
+tCard = function(t){
+  const base = baseWorkoutTCard(t);
+  const latest = latestWorkoutSession(t);
+  if(!latest) return base;
+  const f = latest.feedback;
+  const summary = '<div class="' + (workoutFeedbackSevere(f) ? 'errBox' : 'noteBox') + '" style="margin-top:10px">' +
+    '<b>آخر تمرينة:</b> ' + esc(fmtDay(latest.date)) + ' • ' + esc(latest.dayName) + ' • ' +
+    latest.doneExercises + '/' + latest.exercises.length + ' تمرين • ' + latest.doneSets + ' مجموعة' +
+    (f && f.has ? '<br><b>حس بإيه:</b> مجهود ' + (f.rpe || '—') + '/10 • تعب ' + (f.fatigue || '—') +
+      '/10 • ألم ' + (f.painLevel ? esc(f.painPlace || 'غير محدد') + ' ' + f.painLevel + '/10' : 'مفيش') +
+      (f.note ? ' • ' + esc(f.note) : '') : '<br>لسه ما بعتش إحساسه بعد التمرينة.') + '</div>';
+  const marker = '<div class="row" style="margin-top:12px"><button class="btn pri sm"';
+  return base.includes(marker) ? base.replace(marker, summary + marker) : base + summary;
 };
 
 Object.assign(ACTIONS, levelActions, {
@@ -4913,7 +5073,7 @@ trainees = [];
 S.account = null; S.selTrainee = null; S.aiTrainee = null;
 S.coachProfile = {name:'', contact:'', whatsapp:''};
 window.__GYMK_REAL_READY__ = true;
-window.GYMK_DASHBOARD = {dashCoachMetrics, dashTraineeStage, dashCoachAlerts, dashDailySeries, dashWeeklyVolume, dashWeightPoints, dashWeightStalled, dashStreak, dashIrregularity, followupBadgeCount, traineeAlertInfo};
+window.GYMK_DASHBOARD = {dashCoachMetrics, dashTraineeStage, dashCoachAlerts, dashDailySeries, dashWeeklyVolume, dashWeightPoints, dashWeightStalled, dashStreak, dashIrregularity, followupBadgeCount, traineeAlertInfo, workoutSessionsFor, latestWorkoutSession, workoutFeedback, workoutFeedbackSevere, workoutSessionHtml, workoutHistoryHtml};
 window.GYMK_FOLLOWUP_BADGE = followupBadgeCount;
 window.GYMK_TRAINEE_ALERT = traineeAlertInfo;
 window.GYMK_SUBSCRIPTIONS = {subDateKey, subAddDays, subDiffDays, subPeriod, subInfo,
