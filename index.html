@@ -633,7 +633,7 @@ body.sheet-open .installBanner{display:none!important}
 <body>
 <aside class="rail" id="sideRail" aria-label="أقسام التطبيق"></aside>
 <div id="sidePanelWrap"></div>
-<div class="versionBadge" id="appVersionBadge"><span>نسخة 30-12 تمرين وإحساس المتدرب</span><button type="button" id="appUpdateBtn">تحديث</button></div>
+<div class="versionBadge" id="appVersionBadge"><span>نسخة 30-12 اقتراحات بعد الإحساس</span><button type="button" id="appUpdateBtn">تحديث</button></div>
 <div class="wrap">
  <div class="pickerError" id="pickerError" role="alert" hidden><b>قائمة التمارين ما فتحتش</b><p id="pickerErrorText">حصلت مشكلة أثناء فتح المكتبة. دوس إعادة المحاولة، ولو ظهرت الرسالة دي تاني ابعت سكرين شوت وهي باينة.</p><button type="button" class="btn pri sm" onclick="return window.gymkRetryPicker(event)">إعادة المحاولة</button></div>
  <div class="pickerError" id="actionError" role="alert" hidden><b id="actionErrorTitle">الزرار ما كملش</b><p id="actionErrorText">حصلت مشكلة أثناء تنفيذ الزرار. ابعت سكرين شوت وهي باينة مع علامة النسخة فوق.</p><button type="button" class="btn pri sm" onclick="document.getElementById('actionError').hidden=true">تمام، فهمت</button></div>
@@ -3086,7 +3086,7 @@ render();
   function reloadForUpdate(){
     try {
       var url = new URL(window.location.href);
-      url.searchParams.set('v','20261230-workout-feel1');
+      url.searchParams.set('v','20261230-workout-ai1');
       window.location.replace(url.toString());
     } catch(e){ window.location.reload(); }
   }
@@ -3118,7 +3118,7 @@ render();
     navigator.serviceWorker.addEventListener('message', function(event){
       if(event.data && event.data.type === 'GYMK_SW_UPDATED') reloadOnceForNewWorker();
     });
-    navigator.serviceWorker.register('sw.js?v=20261230-workout-feel1', { scope: './', updateViaCache: 'none' }).then(function(registration){
+    navigator.serviceWorker.register('sw.js?v=20261230-workout-ai1', { scope: './', updateViaCache: 'none' }).then(function(registration){
       swRegistration = registration;
       function activateWaiting(){
         if(registration.waiting){
@@ -3149,8 +3149,8 @@ render();
   }
 })();
 </script>
-<script src="config.js?v=20261230-workout-feel1"></script>
+<script src="config.js?v=20261230-workout-ai1"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="real.js?v=20261230-workout-feel1"></script>
+<script src="real.js?v=20261230-workout-ai1"></script>
 </body>
 </html>

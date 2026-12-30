@@ -42,7 +42,8 @@ const REAL = {
   traineeInviteCode:null, traineeInviteBusy:false,
   dashboardSearch:'', dashboardData:{logs:[],checkins:[],programmes:[],nutrition:[],links:[]},
   subscriptions:[], subscriptionsReady:false, subscriptionsError:'',
-  masterSubSummary:[], subDrafts:{}, subOpenFor:null, subBusy:'', lockInfo:null
+  masterSubSummary:[], subDrafts:{}, subOpenFor:null, subBusy:'', lockInfo:null,
+  workoutAiDecisions:[], workoutAiDrafts:{}, workoutAiBusy:'', workoutAiError:''
 };
 REAL.authRole = REAL.inviteToken ? 'trainee' : 'coach';
 
@@ -1420,6 +1421,13 @@ async function loadCoachData(){
     }
   }
   REAL.dashboardData = {logs, checkins, programmes, nutrition, links: links.data || []};
+  REAL.workoutAiDecisions = []; REAL.workoutAiError = '';
+  if(ids.length){
+    const dec = await REAL.sb.from('workout_ai_decisions').select('*').eq('coach_id', me)
+      .order('updated_at', {ascending:false}).limit(500);
+    if(dec.error) REAL.workoutAiError = 'قرارات اقتراحات الذكاء الاصطناعي لسه محتاجة تفعيل قاعدة البيانات — الاقتراحات ظاهرة، لكن الحفظ مش هيكمل لحد التفعيل.';
+    else REAL.workoutAiDecisions = dec.data || [];
+  }
   await levelLoadForCoach(ids);
   await loadCustomExercises();
   trainees = profiles.map(p => mapTrainee(p,
@@ -2767,7 +2775,7 @@ function workoutSessionsFor(trainee){
     const dayName = l.day_key || (dashIsDayLog(l)
       ? String(l.exercise_key || '').replace(/^__day__\|/, '') : '');
     const key = [l.programme_id || '', l.log_date, dayName || ''].join('|');
-    if(!groups[key]) groups[key] = {key, date:l.log_date, dayName:dayName || 'تمرين',
+    if(!groups[key]) groups[key] = {key, programmeId:l.programme_id || '', date:l.log_date, dayName:dayName || 'تمرين',
       exercises:[], feedback:null, completed:false, updatedAt:l.updated_at || l.created_at || ''};
     const g = groups[key];
     if((l.updated_at || l.created_at || '') > g.updatedAt) g.updatedAt = l.updated_at || l.created_at || '';
@@ -2813,9 +2821,226 @@ function workoutFeedbackHtml(f){
     (workoutFeedbackSevere(f) ? '<br><b>تنبيه:</b> ألم عالي أو تعب شديد — راجع الحمل وكلمه قبل التمرينة الجاية.' : '') +
     '</div>';
 }
+
+function workoutAiDecisionFor(t, session, suggestionKey){
+  return (REAL.workoutAiDecisions || []).find(d => d.trainee_id === (t && t.id) &&
+    d.session_key === (session && session.key) && d.suggestion_key === suggestionKey) || null;
+}
+function workoutAiTextHas(text, words){
+  const x = String(text || '').toLowerCase();
+  return words.some(w => x.indexOf(w) >= 0);
+}
+function workoutAiSuggestions(t, session, history){
+  if(!t || !session || !session.feedback || !session.feedback.has) return [];
+  const f = session.feedback;
+  const prev = (history || workoutSessionsFor(t)).filter(x => x.key !== session.key && x.feedback && x.feedback.has);
+  const doneRatio = session.exercises.length ? session.doneExercises / session.exercises.length : null;
+  const topSets = session.exercises.map(l => {
+    const rows = (Array.isArray(l.sets) ? l.sets : []).filter(x => x && (x.done || x.w || x.r));
+    const best = rows.reduce((m,x) => Math.max(m, Number(x.w) || 0), 0);
+    return (l.exercise_name || 'تمرين') + (best ? ' ' + best + ' كجم' : '') + ' × ' + rows.length + ' مجموعة';
+  }).slice(0, 3).join('، ');
+  const baseReason = 'من تمرينة ' + session.dayName + ': ' + session.doneExercises + '/' + session.exercises.length +
+    ' تمرين، ' + session.doneSets + ' مجموعة' + (topSets ? ' (' + topSets + ')' : '') +
+    '، RPE ' + (f.rpe || '—') + '/10، تعب ' + (f.fatigue || '—') + '/10، ألم ' + f.painLevel + '/10' +
+    (f.painPlace ? ' في ' + f.painPlace : '') + '، وجع عضلات ' + f.soreness + '/10' +
+    (f.sleep ? '، نوم: ' + f.sleep : '') + (f.energy ? '، طاقة: ' + f.energy : '') +
+    (f.note ? '، ملحوظته: «' + f.note + '»' : '') + '.';
+  const out = [];
+  const add = (key, priority, title, text, reason, action, adjustment) =>
+    out.push({key, priority, title, text, reason: reason || baseReason, action: action || 'none', adjustment: adjustment || ''});
+  const danger = workoutAiTextHas((f.painPlace || '') + ' ' + (f.note || ''),
+    ['صدر','قلب','دوخة','دوخان','إغماء','اغماء','تنميل','ضيق نفس','مش قادر اتنفس','مش قادر أتنفس']);
+  if(danger || f.painLevel >= 8){
+    add('pain-danger', 'عاجل', 'كلمه قبل أي تمرينة جاية وحوّل لمختص لو العلامة مستمرة',
+      'وقف التمرين المؤلم مؤقتًا وما تزودش الحمل. اسأله عن مكان الألم وبدأ إمتى وبيزيد مع إيه، ولو فيه ألم صدر/دوخة/تنميل/ضيق نفس أو الألم شديد ومستمر، خليه يراجع مختص/طوارئ حسب شدة العرض. ده مش تشخيص.',
+      baseReason + ' الألم العالي أو كلمات الخطر في ملحوظته محتاجة تدخل قبل تعديل الجدول.', 'contact');
+  } else if(f.painLevel >= 7){
+    add('pain-high', 'عالية', 'خفف وبدّل التمرين المؤلم في اليوم المشابه الجاي',
+      'قلل مجموعة من تمارين اليوم المشابه وخلي السقف RPE 7، وبدّل الحركة اللي بتثير ألم ' + (f.painPlace || 'المكان اللي ذكره') +
+      ' ببديل مريح أو مدى حركة أصغر. لو الألم ما نزلش أو زاد، وقف الحركة وحوّله لمختص.',
+      baseReason, 'builder', 'pain');
+  } else if(f.painLevel >= 4){
+    add('pain-watch', 'متوسطة', 'ثبّت الحمل وراقب الألم، ما تزودش دلوقتي',
+      'كرر نفس الأوزان أو قلل 5–10٪ في الحركة المرتبطة بألم ' + (f.painPlace || 'المكان المذكور') +
+      '، راجع الشكل ومدى الحركة، واسأله بعد التمرينة الجاية: الألم نزل ولا ثابت ولا زاد؟',
+      baseReason, 'builder', 'hold');
+  }
+  const prevFatigue = prev.length && prev[0].feedback.fatigue ? prev[0].feedback.fatigue : null;
+  const highFatigueStreak = [session].concat(prev.slice(0,2)).filter(x => x.feedback && Number(x.feedback.fatigue) >= 8).length;
+  if(Number(f.fatigue) >= 8 || Number(f.rpe) >= 9.5 || highFatigueStreak >= 3){
+    add('deload-fatigue', Number(f.fatigue) >= 9 ? 'عالية' : 'متوسطة', 'ديلود خفيف في اليوم المشابه الجاي',
+      'قلل مجموعة من كل تمرين في اليوم المشابه (حوالي 20–30٪ حجم أقل) وخلي السقف RPE 7، وزود راحة بين المجموعات. راجع نومه وأكله قبل ما ترجع تزود.',
+      baseReason + (prevFatigue ? ' التعب اللي قبله كان ' + prevFatigue + '/10.' : '') +
+      (highFatigueStreak >= 3 ? ' وده ثالث تسجيل تعب عالي قريب.' : ''), 'builder', 'deload');
+  } else if(prevFatigue !== null && Number(f.fatigue) - prevFatigue >= 2){
+    add('fatigue-rising', 'متوسطة', 'التعب طالع بسرعة — ثبّت الحمل وراجع الاستشفاء',
+      'ما تزودش الوزن أو المجموعات المرة الجاية. اسأله عن النوم والأكل والضغط اليومي، ولو التعب فضل طالع اعمل ديلود أسبوع.',
+      baseReason + ' التعب زاد من ' + prevFatigue + '/10 في آخر تمرينة مسجلة إلى ' + f.fatigue + '/10.', 'assistant');
+  }
+  if(f.soreness >= 7){
+    add('soreness-high', 'متوسطة', 'وجع العضلات عالي — قلل حجم نفس العضلة مؤقتًا',
+      'في أقرب يوم لنفس العضلة قلل مجموعة أو اتنين وخلي الإحماء تدريجي، وسيب مسافة أكبر قبل تكرار نفس العضلة لو الجدول يسمح.',
+      baseReason, 'builder', 'deload');
+  }
+  if(workoutAiTextHas(f.sleep, ['قليل','وحش','سيئ','سيء','أقل','متقطع']) ||
+     workoutAiTextHas(f.energy, ['قليلة','قليل','وحشة','منخفضة','تعبان']) ||
+     workoutAiTextHas(f.note, ['نوم','منامتش','ما نمتش','جوع','جعان','ما اكلتش','ما أكلتش'])){
+    add('recovery-basics', 'متوسطة', 'راجع النوم والأكل قبل زيادة الحمل',
+      'اسأله نام كام ساعة وأكل إيه قبل التمرين، وثبّت الحمل لحد ما النوم/الأكل يتحسنوا. اقترح وجبة قبل التمرين فيها كارب وبروتين حسب خطته، ومية وخطوات خفيفة في يوم الراحة.',
+      baseReason, 'assistant');
+  }
+  if(doneRatio !== null && doneRatio < 0.6 && session.exercises.length >= 3){
+    add('completion-low', 'متوسطة', 'التمرينة ما كملتش — قصّر اليوم أو قلل الحجم',
+      'أنجز ' + session.doneExercises + ' من ' + session.exercises.length + ' تمرين بس. اسأله الوقت ولا التعب ولا الألم هو السبب، وفكر تشيل مجموعة من آخر تمرينين أو تستخدم سوبر سيت خفيف لو مناسب.',
+      baseReason, 'builder', 'deload');
+  }
+  if(!out.length && Number(f.rpe) > 0 && Number(f.rpe) <= 6.5 && Number(f.fatigue || 0) <= 5 &&
+     f.painLevel <= 2 && (doneRatio === null || doneRatio >= 0.8)){
+    add('progress-small', 'منخفضة', 'تقدم صغير محسوب المرة الجاية',
+      'زود تمرين واحد بس: +1 عدة في آخر مجموعة أو +2.5–5٪ وزن لو الشكل ثابت ومفيش ألم. ما تزودش كل التمارين مرة واحدة.',
+      baseReason + ' المجهود والتعب منخفضين والإنجاز كويس، ففي مساحة تقدم صغير.', 'builder', 'progress');
+  } else if(!out.length && Number(f.rpe) >= 7 && Number(f.rpe) <= 8.5 &&
+     Number(f.fatigue || 0) <= 7 && f.painLevel <= 3){
+    add('hold-consolidate', 'منخفضة', 'ثبّت الحمل وكرر الأداء بنفس الجودة',
+      'خلي نفس الأوزان والمجموعات المرة الجاية وحاول نفس العدات بشكل أنضف أو راحة أظبط. لو RPE نزل والتعب فضل معقول، زود بعدها تقدم صغير.',
+      baseReason + ' الحمل كان مناسب ومفيش إشارة خطر، فالتثبيت أنسب من القفز.', 'builder', 'hold');
+  }
+  if(!out.length){
+    add('monitor-next', 'منخفضة', 'راقب التمرينة الجاية قبل تغيير كبير',
+      'البيانات مش بتقول تغيير عاجل. ثبّت الخطة واسأله بعد اليوم المشابه عن الألم والتعب وRPE، وقارنهم بالتمرينة دي قبل أي زيادة.',
+      baseReason, 'assistant');
+  }
+  const rank = {'عاجل':0, 'عالية':1, 'متوسطة':2, 'منخفضة':3};
+  return out.sort((a,b) => rank[a.priority] - rank[b.priority]).slice(0, 4);
+}
+function workoutAiDraftKey(t, session, key){ return [t && t.id, session && session.key, key].join('|'); }
+function workoutAiSuggestionHtml(t, session, sug, compact){
+  const decision = workoutAiDecisionFor(t, session, sug.key);
+  if(decision && decision.decision === 'rejected') return '';
+  const draftKey = workoutAiDraftKey(t, session, sug.key);
+  const editing = Object.prototype.hasOwnProperty.call(REAL.workoutAiDrafts, draftKey);
+  const busy = REAL.workoutAiBusy === draftKey;
+  const priColor = sug.priority === 'عاجل' || sug.priority === 'عالية'
+    ? 'background:rgba(220,38,38,.25);color:#fecaca'
+    : sug.priority === 'متوسطة' ? 'background:rgba(245,158,11,.22);color:#fde68a' : '';
+  let h = '<div class="noteBox" style="margin-top:10px;text-align:right">' +
+    '<div class="row"><b style="flex:1;min-width:170px">' + esc(sug.title) + '</b>' +
+    '<span class="tag" style="' + priColor + '">أولوية ' + esc(sug.priority) + '</span></div>' +
+    '<p style="margin:7px 0">' + esc(decision && decision.decision === 'modified' && decision.coach_text
+      ? decision.coach_text : sug.text) + '</p>' +
+    '<p class="small" style="margin:0"><b>ليه الاقتراح ده؟</b> ' + esc(sug.reason) + '</p>';
+  if(decision){
+    h += '<div class="okBox" style="margin-top:9px"><b>قرارك محفوظ:</b> ' +
+      (decision.decision === 'modified' ? 'عدّلت الاقتراح واعتمدت نسختك' : 'وافقت على الاقتراح') +
+      '. مفيش حاجة اتطبقت أو اتبعتت تلقائيًا.</div>';
+    if(sug.action === 'builder')
+      h += '<button class="btn sm" style="margin-top:8px" ' +
+        A('workoutAiOpenBuilder', t.id, session.key, sug.key) + '>افتح التعديل في المنشئ وراجعه بنفسك</button>';
+    else if(sug.action === 'assistant')
+      h += '<button class="btn sm" style="margin-top:8px" ' + A('aiFor', t.id) + '>افتح المساعد بالإجابات دي</button>';
+    return h + '</div>';
+  }
+  if(editing){
+    const safeId = 'workoutAiEdit-' + draftKey.replace(/[^a-zA-Z0-9_-]/g, '-');
+    h += '<label class="f" style="margin-top:10px" for="' + safeId + '">نسختك المعدلة — انت صاحب القرار</label>' +
+      '<textarea class="inp" id="' + safeId + '" rows="4" ' +
+      actAttr('input', 'workoutAiDraft', [t.id, session.key, sug.key]) + '>' +
+      esc(REAL.workoutAiDrafts[draftKey]) + '</textarea>' +
+      '<div class="row" style="margin-top:8px">' +
+      '<button class="btn pri sm" ' + (busy ? 'disabled' : '') + ' ' +
+        A('workoutAiSaveModified', t.id, session.key, sug.key) + '>احفظ تعديلي واعتمده</button>' +
+      '<button class="btn ghost sm" ' + A('workoutAiCancelModify', t.id, session.key, sug.key) + '>إلغاء التعديل</button></div>';
+    return h + '</div>';
+  }
+  h += '<div class="row" style="margin-top:9px">' +
+    '<button class="btn pri sm" ' + (busy ? 'disabled' : '') + ' ' +
+      A('workoutAiApprove', t.id, session.key, sug.key) + '>أوافق وأطبق</button>' +
+    '<button class="btn sm" ' + (busy ? 'disabled' : '') + ' ' +
+      A('workoutAiModify', t.id, session.key, sug.key) + '>أعدّل</button>' +
+    '<button class="btn ghost sm" ' + (busy ? 'disabled' : '') + ' ' +
+      A('workoutAiReject', t.id, session.key, sug.key) + '>أرفض</button></div>' +
+    '<p class="small" style="margin:7px 0 0">الذكاء الاصطناعي بيقترح بس — مفيش تطبيق أو إرسال غير بقرارك.</p>';
+  return h + '</div>';
+}
+function workoutAiSuggestionsHtml(t, session, compact){
+  if(!S.account || S.account.role !== 'coach') return '';
+  if(!session || !session.feedback || !session.feedback.has)
+    return '<div class="noteBox" style="margin-top:10px"><b>اقتراحات الذكاء الاصطناعي بناءً على إحساسه</b>' +
+      '<p class="small" style="margin:6px 0 0">لسه مفيش تمرينة وإحساس مبعوتين، فمفيش اقتراحات. أول ما المتدرب يقفل يومه ويبعت إحساسه هتظهر هنا.</p></div>';
+  const suggestions = workoutAiSuggestions(t, session);
+  const rejected = suggestions.filter(sug => {
+    const d = workoutAiDecisionFor(t, session, sug.key);
+    return d && d.decision === 'rejected';
+  }).length;
+  const visible = suggestions.map(sug => workoutAiSuggestionHtml(t, session, sug, compact)).join('');
+  return '<section style="margin-top:12px"><h4 style="margin:0">اقتراحات الذكاء الاصطناعي بناءً على إحساسه</h4>' +
+    '<p class="small" style="margin:5px 0 0">مبنية على تمرينه وأوزانه وعداته وإحساسه ومقارنة بآخر تمرينات. انت اللي تقرر: أوافق وأطبق، أعدّل، أو أرفض.</p>' +
+    (REAL.workoutAiError ? '<div class="errBox" style="margin-top:9px">' + esc(REAL.workoutAiError) + '</div>' : '') +
+    (visible || '<p class="small" style="margin-top:9px">كل اقتراحات التمرينة دي اترفضت بقرارك ومش هتظهر تاني لنفس التمرينة.</p>') +
+    (rejected && visible ? '<p class="small" style="margin-top:8px">في ' + rejected + ' اقتراح مرفوض محفوظ ومخفي لنفس التمرينة.</p>' : '') +
+    '</section>';
+}
+function workoutAiFind(tid, sessionKey, suggestionKey){
+  const t = (trainees || []).find(x => x.id === tid);
+  const session = t ? workoutSessionsFor(t).find(x => x.key === sessionKey) : null;
+  const sug = t && session ? workoutAiSuggestions(t, session).find(x => x.key === suggestionKey) : null;
+  return {t, session, sug};
+}
+async function workoutAiSaveDecision(tid, sessionKey, suggestionKey, decision, coachText){
+  const found = workoutAiFind(tid, sessionKey, suggestionKey);
+  if(!found.t || !found.session || !found.sug){ toast('الاقتراح ده مش موجود دلوقتي — حدّث البيانات وجرب تاني'); return null; }
+  const draftKey = workoutAiDraftKey(found.t, found.session, suggestionKey);
+  REAL.workoutAiBusy = draftKey; render();
+  const row = {coach_id: REAL.profile.id, trainee_id: tid, session_key: sessionKey,
+    suggestion_key: suggestionKey, decision, suggestion_title: found.sug.title,
+    suggestion_text: found.sug.text, coach_text: coachText || null,
+    updated_at: new Date().toISOString()};
+  const {data, error} = await REAL.sb.from('workout_ai_decisions')
+    .upsert(row, {onConflict:'coach_id,trainee_id,session_key,suggestion_key'}).select().single();
+  REAL.workoutAiBusy = '';
+  if(error){
+    REAL.workoutAiError = 'قرارك ما اتحفظش — ' + errAr(error);
+    render(); toast('قرارك ما اتحفظش، شوف الرسالة فوق الاقتراحات'); return null;
+  }
+  REAL.workoutAiError = '';
+  REAL.workoutAiDecisions = (REAL.workoutAiDecisions || []).filter(d =>
+    !(d.trainee_id === tid && d.session_key === sessionKey && d.suggestion_key === suggestionKey));
+  REAL.workoutAiDecisions.unshift(data || row);
+  delete REAL.workoutAiDrafts[draftKey];
+  return found;
+}
+function workoutAiOpenBuilder(tid, sessionKey, suggestionKey){
+  const found = workoutAiFind(tid, sessionKey, suggestionKey);
+  if(!found.t || !found.session || !found.sug){ toast('مش لاقي التمرينة أو الاقتراح — حدّث البيانات'); return; }
+  const decision = workoutAiDecisionFor(found.t, found.session, suggestionKey);
+  const text = decision && decision.decision === 'modified' && decision.coach_text
+    ? decision.coach_text : found.sug.text;
+  buildFor(tid);
+  const days = S.builder && Array.isArray(S.builder.days) ? S.builder.days : [];
+  let idx = days.findIndex(d => d.name === found.session.dayName);
+  if(idx < 0) idx = 0;
+  S.bDay = idx;
+  const day = days[idx];
+  if(day && Array.isArray(day.items)){
+    day.items.forEach(it => {
+      if(found.sug.adjustment === 'deload' || found.sug.adjustment === 'pain'){
+        it.sets = Math.max(1, (Number(it.sets) || 1) - 1); it.rpe = 'RPE 7';
+      }
+      const note = 'قرار المدرب بعد إحساس ' + found.session.date + ': ' + text;
+      if(String(it.note || '').indexOf(note) < 0)
+        it.note = (it.note ? it.note + ' • ' : '') + note;
+    });
+  }
+  S.assignSel = [tid]; S.briefClient = tid; S.mode = 'coach'; go('builder');
+  setTimeout(() => jumpTo('b-items'), 80);
+  toast('فتحت التعديل المقترح في المنشئ — راجعه وعدّله واحفظ وابعت بنفسك. مفيش حاجة اتبعتت تلقائيًا');
+}
+
 function workoutSessionHtml(t, session, compact){
   if(!session) return '<section class="card"><h3 style="margin-top:0">آخر تمرينة</h3>' +
-    '<p class="sub" style="margin:0">لسه مفيش تمرينة مسجلة من ' + esc(t && t.name || 'المتدرب') + '.</p></section>';
+     '<p class="sub" style="margin:0">لسه مفيش تمرينة مسجلة من ' + esc(t && t.name || 'المتدرب') + '.</p>' +
+    workoutAiSuggestionsHtml(t, null, compact) + '</section>';
   const severe = workoutFeedbackSevere(session.feedback);
   const ex = session.exercises.length ? session.exercises.map(l =>
     '<div class="kv" style="align-items:flex-start"><span>' + (l.completed ? '✓ ' : '• ') +
@@ -2829,7 +3054,8 @@ function workoutSessionHtml(t, session, compact){
     session.doneExercises + '/' + session.exercises.length + ' تمرين مكتمل • ' + session.doneSets + ' مجموعة مسجلة</span></div>' +
     (severe ? '<span class="tag" style="background:rgba(220,38,38,.25);color:#fecaca">ألم/تعب عالي</span>'
       : session.completed ? '<span class="tag g">اليوم مكتمل ✓</span>' : '<span class="tag y">لسه ما قفلش اليوم</span>') +
-    '</div>' + ex + workoutFeedbackHtml(session.feedback) + '</section>';
+     '</div>' + ex + workoutFeedbackHtml(session.feedback) +
+    workoutAiSuggestionsHtml(t, session, compact) + '</section>';
 }
 function coachLatestWorkoutsHtml(){
   if(!(trainees || []).length)
@@ -3242,7 +3468,7 @@ function dashAlertsHtml(alerts){
     '</section>';
 }
 function dashCoachDashboardHtml(){
-  if(!(REAL.profile && isCoachLikeProfile(REAL.profile))) return '';
+  if(!(REAL.profile && isCoachLikeProfile(REAL.profile)) && !(S.account && S.account.role === 'coach')) return '';
   const metrics = dashCoachMetrics();
   const logs = (REAL.dashboardData && REAL.dashboardData.logs) || [];
   const daily = dashDailySeries(logs, 7);
@@ -4792,11 +5018,65 @@ tCard = function(t){
     (f && f.has ? '<br><b>حس بإيه:</b> مجهود ' + (f.rpe || '—') + '/10 • تعب ' + (f.fatigue || '—') +
       '/10 • ألم ' + (f.painLevel ? esc(f.painPlace || 'غير محدد') + ' ' + f.painLevel + '/10' : 'مفيش') +
       (f.note ? ' • ' + esc(f.note) : '') : '<br>لسه ما بعتش إحساسه بعد التمرينة.') + '</div>';
+  const suggestions = workoutAiSuggestions(t, latest);
+  const top = suggestions.find(sug => {
+    const d = workoutAiDecisionFor(t, latest, sug.key);
+    return !d || d.decision !== 'rejected';
+  });
+  const ai = top ? '<div class="noteBox" style="margin-top:10px"><b>اقتراح الذكاء الاصطناعي بناءً على إحساسه:</b> ' +
+    esc(top.title) + ' <span class="tag">أولوية ' + esc(top.priority) + '</span>' +
+    '<p class="small" style="margin:6px 0">' + esc(top.text) + '</p>' +
+    workoutAiSuggestionHtml(t, latest, top, true) + '</div>' : '';
   const marker = '<div class="row" style="margin-top:12px"><button class="btn pri sm"';
-  return base.includes(marker) ? base.replace(marker, summary + marker) : base + summary;
+  return base.includes(marker) ? base.replace(marker, summary + ai + marker) : base + summary + ai;
 };
 
-Object.assign(ACTIONS, levelActions, {
+
+const workoutAiActions = {
+  workoutAiApprove: async (el, tid, sessionKey, suggestionKey) => {
+    const found = await workoutAiSaveDecision(tid, sessionKey, suggestionKey, 'approved', null);
+    if(!found) return;
+    if(found.sug.action === 'builder') workoutAiOpenBuilder(tid, sessionKey, suggestionKey);
+    else if(found.sug.action === 'assistant'){ S.aiTrainee = tid; go('ai'); toast('قرارك اتحفظ ✓ فتحت المساعد، ومفيش حاجة اتبعتت'); }
+    else { render(); toast('قرارك اتحفظ ✓ مفيش تطبيق أو إرسال تلقائي'); }
+  },
+  workoutAiModify: (el, tid, sessionKey, suggestionKey) => {
+    const found = workoutAiFind(tid, sessionKey, suggestionKey);
+    if(!found.sug) return;
+    REAL.workoutAiDrafts[workoutAiDraftKey(found.t, found.session, suggestionKey)] = found.sug.text;
+    render();
+  },
+  workoutAiDraft: (el, tid, sessionKey, suggestionKey) => {
+    const found = workoutAiFind(tid, sessionKey, suggestionKey);
+    if(found.t && found.session)
+      REAL.workoutAiDrafts[workoutAiDraftKey(found.t, found.session, suggestionKey)] = el.value;
+  },
+  workoutAiCancelModify: (el, tid, sessionKey, suggestionKey) => {
+    const found = workoutAiFind(tid, sessionKey, suggestionKey);
+    if(found.t && found.session)
+      delete REAL.workoutAiDrafts[workoutAiDraftKey(found.t, found.session, suggestionKey)];
+    render();
+  },
+  workoutAiSaveModified: async (el, tid, sessionKey, suggestionKey) => {
+    const found = workoutAiFind(tid, sessionKey, suggestionKey);
+    if(!found.t || !found.session || !found.sug) return;
+    const text = String(REAL.workoutAiDrafts[workoutAiDraftKey(found.t, found.session, suggestionKey)] || '').trim();
+    if(!text){ toast('اكتب نسختك المعدلة الأول'); return; }
+    const saved = await workoutAiSaveDecision(tid, sessionKey, suggestionKey, 'modified', text);
+    if(!saved) return;
+    if(saved.sug.action === 'builder') workoutAiOpenBuilder(tid, sessionKey, suggestionKey);
+    else if(saved.sug.action === 'assistant'){ S.aiTrainee = tid; go('ai'); toast('تعديلك اتحفظ ✓ فتحت المساعد، ومفيش حاجة اتبعتت'); }
+    else { render(); toast('تعديلك اتحفظ ✓ انت صاحب القرار'); }
+  },
+  workoutAiReject: async (el, tid, sessionKey, suggestionKey) => {
+    const found = await workoutAiSaveDecision(tid, sessionKey, suggestionKey, 'rejected', null);
+    if(found){ render(); toast('اترفض واتحفظ قرارك — الاقتراح ده مش هيظهر تاني لنفس التمرينة'); }
+  },
+  workoutAiOpenBuilder: (el, tid, sessionKey, suggestionKey) =>
+    workoutAiOpenBuilder(tid, sessionKey, suggestionKey)
+};
+
+Object.assign(ACTIONS, levelActions, workoutAiActions, {
   openCustomExercise: (el, id, returnTo) => openCustomExerciseForm(id || null, returnTo || 'lib'),
   customFile: (el, kind) => customFileChosen(kind, el),
   customRemoveMedia: (el, kind) => {
@@ -5073,7 +5353,7 @@ trainees = [];
 S.account = null; S.selTrainee = null; S.aiTrainee = null;
 S.coachProfile = {name:'', contact:'', whatsapp:''};
 window.__GYMK_REAL_READY__ = true;
-window.GYMK_DASHBOARD = {dashCoachMetrics, dashTraineeStage, dashCoachAlerts, dashDailySeries, dashWeeklyVolume, dashWeightPoints, dashWeightStalled, dashStreak, dashIrregularity, followupBadgeCount, traineeAlertInfo, workoutSessionsFor, latestWorkoutSession, workoutFeedback, workoutFeedbackSevere, workoutSessionHtml, workoutHistoryHtml};
+window.GYMK_DASHBOARD = {dashCoachMetrics, dashTraineeStage, dashCoachAlerts, dashDailySeries, dashWeeklyVolume, dashWeightPoints, dashWeightStalled, dashStreak, dashIrregularity, followupBadgeCount, traineeAlertInfo, workoutSessionsFor, latestWorkoutSession, workoutFeedback, workoutFeedbackSevere, workoutSessionHtml, workoutHistoryHtml, workoutAiSuggestions, workoutAiSuggestionsHtml, workoutAiDecisionFor, dashCoachDashboardHtml, coachLatestWorkoutsHtml};
 window.GYMK_FOLLOWUP_BADGE = followupBadgeCount;
 window.GYMK_TRAINEE_ALERT = traineeAlertInfo;
 window.GYMK_SUBSCRIPTIONS = {subDateKey, subAddDays, subDiffDays, subPeriod, subInfo,
