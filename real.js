@@ -751,7 +751,7 @@ const _journeyHtml = journeyHtml;
 journeyHtml = function(){ return ''; };
 pilotBanner = function(){
   if(!REAL.configured)
-    return '<div class="noteBox" style="margin-bottom:12px"><b>لسه محتاج إعداد قاعدة البيانات</b> — النسخة دي مش هتشتغل كحسابات حقيقية غير لما يتحط رابط مشروع Supabase والمفتاح العام في config.js وتتظبط إعدادات الدخول. مفيش مزامنة شغالة دلوقتي.</div>';
+    return '<div class="noteBox" style="margin-bottom:12px"><b>لسه محتاج إعداد قاعدة البيانات</b> — التطبيق مش هيشتغل كحسابات حقيقية غير لما يتحط رابط مشروع Supabase والمفتاح العام في config.js وتتظبط إعدادات الدخول. مفيش مزامنة شغالة دلوقتي.</div>';
   if(REAL.profile && REAL.inviteConflict && REAL.inviteToken)
     return '<div class="errBox" style="margin-bottom:12px"><b>انت داخل دلوقتي بحساب مدرب، وفتحت لينك دعوة قديم.</b> لينكات الدعوة القديمة ما بقتش تعمل حساب متدرب. لو معاك كود دعوة جديد بيبدأ بـ GYMT، سجل خروج وادخل «دخول المتدرب» ثم «عندي كود دعوة من المدرب». ولو مدربك عملك حساب بنفسه، ادخل باسم المستخدم وكلمة السر المؤقتة.' +
       '<div class="row" style="margin-top:10px"><button class="btn sm gold" ' + A('realLogoutInvite') + '>تسجيل خروج ودخول المتدرب</button>' +
@@ -855,7 +855,7 @@ vAuth = function(){
   const p = pendingProfile() || {};
   if(!REAL.configured){
     return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>' +
-      '<h1>GYMK Coach</h1><p class="sub">النسخة الحقيقية جاهزة في الكود، ولسه محتاجة ربط قاعدة البيانات عشان الحسابات تشتغل بين الموبايلات.</p></section>' +
+      '<h1>GYMK Coach</h1><p class="sub">التطبيق جاهز في الكود، ولسه محتاج ربط قاعدة البيانات عشان الحسابات تشتغل بين الموبايلات.</p></section>' +
       '<section class="card authForm"><h2>إعداد مطلوب قبل التشغيل</h2>' +
       '<p class="sub">1) إنشاء مشروع Supabase منفصل. 2) تشغيل ملفات supabase SQL ونشر Edge Function إنشاء حسابات المتدربين. 3) تفعيل الدخول بالإيميل للمدرب وضبط Site URL وRedirect URLs على لينك التطبيق. 4) نسخ Project URL وanon key في config.js.</p>' +
       (REAL.inviteToken ? '<div class="okBox" style="margin-top:12px">فتحت لينك دعوة قديم — حساب المتدرب بيتعمل من مدربه باسم مستخدم وكلمة سر مؤقتة، والمتدرب بيدخل بيهم من «دخول المتدرب».</div>' : '') +
@@ -3986,7 +3986,9 @@ function accountSettingsHtml(){
     passwordField('setPassword2', 'أكد كلمة السر', 'new-password', 1) + '</div>' +
     '<p class="small" style="margin:0 0 10px">8 حروف على الأقل وفيها حروف وأرقام، وما تستخدمهاش في حسابات تانية.</p>' +
     '<div class="row"><button class="btn pri" ' + (REAL.busy ? 'disabled ' : '') + A('realSetPassword') + '>احفظ كلمة السر</button>' +
-    '<button class="btn ghost" ' + A('realLogout') + '>تسجيل خروج</button></div></section>';
+    '<button class="btn ghost" ' + A('realLogout') + '>تسجيل خروج</button></div>' +
+    '<div class="appUpdateRow"><div><b>تحديث التطبيق</b><p class="small" style="margin:3px 0 0">التحديثات بتوصل تلقائيًا، ودوس هنا لو عايز تتأكد دلوقتي.</p></div>' +
+    '<button type="button" class="btn ghost" onclick="return window.gymkUpdateApp(this)">↻ حدّث التطبيق</button></div></section>';
   return h;
 }
 const _vDashReal = vDash;

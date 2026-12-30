@@ -40,6 +40,6 @@
   "orientation": "portrait",
   "scope": "./",
   "short_name": "GYMK Coach",
-  "start_url": "./?v=20261230-workout-ai1",
+  "start_url": "./?v=20261230-clean-ui1",
   "theme_color": "#0d1130"
 }

@@ -10,6 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="GYMK Coach">
 <meta name="application-name" content="GYMK Coach">
+<meta name="author" content="Eslam Himeda">
+<meta name="copyright" content="© 2026 Eslam Himeda — GYMK Coach. جميع الحقوق محفوظة">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="apple-touch-icon" sizes="192x192" href="icons/icon-192.png">
@@ -131,9 +133,11 @@ label.f{display:block;font-size:12px;font-weight:800;color:var(--mut);margin-bot
 @media(max-height:600px){.railBtn{min-height:46px}.railBrand{padding-bottom:8px;min-height:50px}}
 /* شريط الاختيارات اللي بيفتح جنب الريل */
 .sideScrim{position:fixed;inset:0;z-index:53;background:rgba(4,6,20,.48);animation:fade .2s ease;pointer-events:none}
-.versionBadge{position:fixed;top:calc(8px + env(safe-area-inset-top,0px));left:8px;z-index:120;display:flex;align-items:center;gap:7px;padding:6px 8px 6px 10px;border-radius:999px;background:rgba(13,17,48,.92);border:1px solid rgba(196,181,253,.55);color:#ddd6fe;font-size:11px;font-weight:800;box-shadow:0 8px 24px rgba(0,0,0,.4)}
-.versionBadge button{min-height:30px;padding:4px 10px;border:0;border-radius:999px;background:linear-gradient(135deg,var(--vio),var(--vio2));color:#fff;font:inherit;cursor:pointer}
-.versionBadge.updateReady{border-color:#fbbf24;color:#fde68a}
+.appFooter{margin:22px auto 4px;padding:16px 10px calc(8px + env(safe-area-inset-bottom,0px));border-top:1px solid var(--line);text-align:center;color:var(--mut);font-size:12px;line-height:1.8;overflow-wrap:anywhere}
+body:has(.installBanner.show) .appFooter{margin-bottom:170px}
+.appUpdateRow{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.appUpdateRow .btn{min-height:44px}
+@media(max-width:480px){.appUpdateRow{align-items:stretch}.appUpdateRow>div{flex:1 1 100%}.appUpdateRow .btn{flex:1 1 100%}}
 .pickerError{margin:0 0 14px;padding:14px;border-radius:18px;background:rgba(127,29,29,.88);border:1px solid rgba(252,165,165,.75);color:#fff;box-shadow:0 14px 34px rgba(0,0,0,.35)}
 .pickerError[hidden]{display:none!important}
 .pickerError b{display:block;margin-bottom:5px;font-size:15px}
@@ -633,11 +637,11 @@ body.sheet-open .installBanner{display:none!important}
 <body>
 <aside class="rail" id="sideRail" aria-label="أقسام التطبيق"></aside>
 <div id="sidePanelWrap"></div>
-<div class="versionBadge" id="appVersionBadge"><span>نسخة 30-12 اقتراحات بعد الإحساس</span><button type="button" id="appUpdateBtn">تحديث</button></div>
 <div class="wrap">
  <div class="pickerError" id="pickerError" role="alert" hidden><b>قائمة التمارين ما فتحتش</b><p id="pickerErrorText">حصلت مشكلة أثناء فتح المكتبة. دوس إعادة المحاولة، ولو ظهرت الرسالة دي تاني ابعت سكرين شوت وهي باينة.</p><button type="button" class="btn pri sm" onclick="return window.gymkRetryPicker(event)">إعادة المحاولة</button></div>
- <div class="pickerError" id="actionError" role="alert" hidden><b id="actionErrorTitle">الزرار ما كملش</b><p id="actionErrorText">حصلت مشكلة أثناء تنفيذ الزرار. ابعت سكرين شوت وهي باينة مع علامة النسخة فوق.</p><button type="button" class="btn pri sm" onclick="document.getElementById('actionError').hidden=true">تمام، فهمت</button></div>
+ <div class="pickerError" id="actionError" role="alert" hidden><b id="actionErrorTitle">الزرار ما كملش</b><p id="actionErrorText">حصلت مشكلة أثناء تنفيذ الزرار. ابعت سكرين شوت وهي باينة.</p><button type="button" class="btn pri sm" onclick="document.getElementById('actionError').hidden=true">تمام، فهمت</button></div>
  <main id="app"><p class="sub" style="text-align:center;padding:44px 0">جاري تحميل لوحة المدرب…</p></main>
+ <footer class="appFooter">© 2026 Eslam Himeda — GYMK Coach. جميع الحقوق محفوظة</footer>
 </div>
 <div class="overlay" id="overlay"><div class="sheet" id="sheet"></div></div>
 <div class="toast" id="toast"></div>
@@ -1134,7 +1138,7 @@ function railGo(screen,anchor){S.railSection=null;S.screen=screen;render();
 function railLib(m){S.railSection=null;S.libMuscle=m;S.libSub='الكل';S.libLimit=36;S.screen='lib';render();
  setTimeout(()=>jumpTo(m==='الكل'?'lib-sections':'lib-filters'),70)}
 const PILOT_NOTE='الحسابات والبرامج والتسجيلات محاكاة على الجهاز ده بس، ومش بتتزامن بين موبايل المدرب وموبايل المتدرب لسه. أزرار الواتساب وفيديوهات الشرح حقيقية وبتشتغل من الأرقام اللي بتتكتب في الحسابات.';
-function pilotBanner(){return '<div class="noteBox" style="margin-bottom:12px"><b>نسخة تجريبية</b> — '+PILOT_NOTE+'</div>'}
+function pilotBanner(){return '<div class="noteBox" style="margin-bottom:12px"><b>تجربة على نفس الجهاز</b> — '+PILOT_NOTE+'</div>'}
 function render(){renderRail();const app=$('#app');
  if(!window.__GYMK_REAL_READY__){app.innerHTML='<section class="card hero" style="text-align:center;padding:44px 18px"><h1>GYMK Coach</h1><p class="sub">جاري تجهيز حسابك…</p></section>';return}
  if(!S.account)app.innerHTML=vAuth();
@@ -1369,7 +1373,7 @@ function vAuth(){
  return '<div class="authWrap"><section class="card hero authHero"><div class="authLogo">G</div>'+
  '<h1>جرّب GYMK Coach كمدرب ومتدرب</h1>'+
  '<p class="sub" style="max-width:640px;margin:0 auto">مش تطبيقين منفصلين — منظومة واحدة بحسابين. المدرب يعمل حسابه ويدعي عميله بكود، العميل يفعّل حسابه ويتربط بيه، البرنامج يتبعت ويظهر عند المتدرب، والمتدرب يسجل تمرينه والمدرب يشوفه. بدّل بين الحسابين وشوف كل خطوة من الطرفين.</p>'+
- '<div class="row" style="justify-content:center;margin-top:12px"><span class="tag y">نسخة تجريبية — Pilot</span><span class="tag c">محاكاة على نفس الجهاز</span><span class="tag">لسه مفيش مزامنة بين الموبايلات</span></div></section>'+
+ '<div class="row" style="justify-content:center;margin-top:12px"><span class="tag y">تجربة على نفس الجهاز</span><span class="tag c">محاكاة على نفس الجهاز</span><span class="tag">لسه مفيش مزامنة بين الموبايلات</span></div></section>'+
  journeyHtml()+
  '<div class="authGrid">'+
  '<section class="card accountCard"><span class="bigIco">'+railIcon('coach',30)+'</span>'+
@@ -1384,7 +1388,7 @@ function vAuth(){
  '<button class="btn '+(S.lastTrainee?'':'gold')+'" style="padding:14px" '+A('authView','traineeInvite')+'>عندي كود دعوة من مدربي</button>'+
  '<button class="btn sm ghost" '+A('traineeQuick')+'>دخول المتدرب</button></section>'+
  '</div>'+
- '<p class="small" style="text-align:center;margin-top:14px;line-height:1.9">دي نسخة تجريبية للتجربة والعرض: الحسابات والدعوات والبرامج والتسجيلات محاكاة على الجهاز ده بس وبتتمسح بقفل الصفحة، ومش بتتزامن بين موبايل المدرب وموبايل المتدرب لسه. متكتبش كلمة سرك الحقيقية أبدًا. المزامنة الحقيقية هتحتاج حسابات وقاعدة بيانات على سيرفر.</p></div>';
+ '<p class="small" style="text-align:center;margin-top:14px;line-height:1.9">دي تجربة للعرض: الحسابات والدعوات والبرامج والتسجيلات محاكاة على الجهاز ده بس وبتتمسح بقفل الصفحة، ومش بتتزامن بين موبايل المدرب وموبايل المتدرب لسه. متكتبش كلمة سرك الحقيقية أبدًا. المزامنة الحقيقية هتحتاج حسابات وقاعدة بيانات على سيرفر.</p></div>';
 }
 function fieldVal(id){const el=document.getElementById(id);return el?el.value.trim():''}
 function coachRegister(){
@@ -1708,7 +1712,7 @@ function pickerBtnAttrs(replaceIdx){
 function hidePickerError(){const box=document.getElementById('pickerError');if(box)box.hidden=true}
 function showPickerError(err){
  const box=document.getElementById('pickerError'),txt=document.getElementById('pickerErrorText');
- if(txt)txt.textContent='حصلت مشكلة أثناء فتح المكتبة'+(err&&err.message?' ('+String(err.message).slice(0,90)+')':'')+'. دوس إعادة المحاولة، ولو ظهرت الرسالة دي تاني ابعت سكرين شوت وهي باينة مع علامة النسخة فوق.';
+ if(txt)txt.textContent='حصلت مشكلة أثناء فتح المكتبة'+(err&&err.message?' ('+String(err.message).slice(0,90)+')':'')+'. دوس إعادة المحاولة، ولو ظهرت الرسالة دي تاني ابعت سكرين شوت وهي باينة.';
  if(box){box.hidden=false;try{box.scrollIntoView({behavior:'smooth',block:'start'})}catch(e){box.scrollIntoView()}}
 }
 window.gymkOpenPickerDirect=function(ev,replaceIdx){
@@ -1958,7 +1962,7 @@ function vAssign(){
   :ctx.t?briefHtml(ctx.p,ctx.t,ctx.opts)
   :'<p class="sub" style="text-align:center;padding:10px">اختار عميل من فوق عشان يظهر البريف السريع بتاعه هنا.</p>')+
  '</div>'+
- '<div class="noteBox" style="margin-top:12px">في التجربة دي الإرسال بيحدّث حساب المتدرب جوه الجلسة: بدّل لحسابه بعد الإرسال وهتلاقي البرنامج والبريف ظهروا عنده. في النسخة الحقيقية هيوصلوا لموبايله مع إشعار.</div>'+
+ '<div class="noteBox" style="margin-top:12px">في التجربة دي الإرسال بيحدّث حساب المتدرب جوه الجلسة: بدّل لحسابه بعد الإرسال وهتلاقي البرنامج والبريف ظهروا عنده. في الحسابات الحقيقية هيوصلوا لموبايله مع إشعار.</div>'+
  '<div class="row" style="margin-top:14px">'+(total
   ?'<button class="btn" '+A('briefToBuilder')+'>عدّل / ضيف تمارين في الجدول</button>'+
    '<button class="btn" '+A('copyBrief','assign')+'>انسخ البريف</button>'+
@@ -2965,7 +2969,7 @@ function showActionError(el,err){
  const reason=err&&err.message?String(err.message).slice(0,140):'سبب غير معروف';
  const box=document.getElementById('actionError'),title=document.getElementById('actionErrorTitle'),txt=document.getElementById('actionErrorText');
  if(title)title.textContent='زرار «'+label+'» ما كملش';
- if(txt)txt.textContent='الحركة: '+act+' — السبب: '+reason+'. ابعت سكرين شوت وهي باينة مع علامة النسخة فوق عشان نصلح السبب نفسه.';
+ if(txt)txt.textContent='الحركة: '+act+' — السبب: '+reason+'. ابعت سكرين شوت وهي باينة عشان نصلح السبب نفسه.';
  if(box){box.hidden=false;try{box.scrollIntoView({behavior:'smooth',block:'start'})}catch(e){box.scrollIntoView()}}
  toast('زرار «'+label+'» ما كملش — شوف رسالة الخطأ فوق');
 }
@@ -3080,32 +3084,35 @@ render();
   // remembered locally so it does not nag on every visit.
   window.setTimeout(showBanner, 1800);
 
-  var updateBtn = document.getElementById('appUpdateBtn');
-  var versionBadge = document.getElementById('appVersionBadge');
   var swRegistration = null;
   function reloadForUpdate(){
     try {
       var url = new URL(window.location.href);
-      url.searchParams.set('v','20261230-workout-ai1');
+      url.searchParams.set('v','20261230-clean-ui1');
       window.location.replace(url.toString());
     } catch(e){ window.location.reload(); }
   }
-  if(updateBtn){
-    updateBtn.addEventListener('click', function(){
-      updateBtn.textContent = 'بيحدّث…';
-      var done = function(){ setTimeout(reloadForUpdate, 350); };
-      if(swRegistration){
+  window.gymkUpdateApp = function(btn){
+    if(btn){ btn.disabled = true; btn.textContent = 'بيحدّث التطبيق…'; }
+    var done = function(){ setTimeout(reloadForUpdate, 350); };
+    if(swRegistration){
+      if(swRegistration.waiting) swRegistration.waiting.postMessage({type:'SKIP_WAITING'});
+      swRegistration.update().then(function(){
         if(swRegistration.waiting) swRegistration.waiting.postMessage({type:'SKIP_WAITING'});
-        swRegistration.update().then(function(){
-          if(swRegistration.waiting) swRegistration.waiting.postMessage({type:'SKIP_WAITING'});
-          done();
-        }).catch(done);
-      } else done();
-    });
-  }
+        done();
+      }).catch(done);
+    } else if('serviceWorker' in navigator && navigator.serviceWorker.getRegistration){
+      navigator.serviceWorker.getRegistration().then(function(registration){
+        swRegistration = registration || null;
+        if(swRegistration && swRegistration.waiting) swRegistration.waiting.postMessage({type:'SKIP_WAITING'});
+        if(swRegistration) return swRegistration.update();
+      }).then(done).catch(done);
+    } else done();
+    return false;
+  };
   if('serviceWorker' in navigator && /^https?:$/.test(window.location.protocol)){
     var hadController = !!navigator.serviceWorker.controller;
-    var updateReloadKey = 'gymk_coach_sw_reload_20261227_ai_no_trainee1';
+    var updateReloadKey = 'gymk_coach_sw_reload_20261230_clean_ui1';
     function reloadOnceForNewWorker(){
       if(!hadController) return;
       try {
@@ -3118,11 +3125,10 @@ render();
     navigator.serviceWorker.addEventListener('message', function(event){
       if(event.data && event.data.type === 'GYMK_SW_UPDATED') reloadOnceForNewWorker();
     });
-    navigator.serviceWorker.register('sw.js?v=20261230-workout-ai1', { scope: './', updateViaCache: 'none' }).then(function(registration){
+    navigator.serviceWorker.register('sw.js?v=20261230-clean-ui1', { scope: './', updateViaCache: 'none' }).then(function(registration){
       swRegistration = registration;
       function activateWaiting(){
         if(registration.waiting){
-          if(versionBadge) versionBadge.classList.add('updateReady');
           registration.waiting.postMessage({type:'SKIP_WAITING'});
         }
       }
@@ -3131,8 +3137,7 @@ render();
         if(!worker) return;
         worker.addEventListener('statechange', function(){
           if(worker.state === 'installed' && navigator.serviceWorker.controller){
-            if(versionBadge) versionBadge.classList.add('updateReady');
-            activateWaiting();
+              activateWaiting();
           }
         });
       });
@@ -3149,8 +3154,8 @@ render();
   }
 })();
 </script>
-<script src="config.js?v=20261230-workout-ai1"></script>
+<script src="config.js?v=20261230-clean-ui1"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="real.js?v=20261230-workout-ai1"></script>
+<script src="real.js?v=20261230-clean-ui1"></script>
 </body>
 </html>
